@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from datetime import datetime
 from typing import Any
 
 import discord
@@ -65,6 +66,18 @@ def _archived_flag(data: Any) -> bool | None:
     if not isinstance(metadata, dict) or "archived" not in metadata:
         return None
     return metadata["archived"] is True
+
+
+def _archive_changed_at(data: Any) -> datetime | None:
+    """When Discord says the archive state last changed, or None when unknown."""
+    metadata = data.get("thread_metadata") if isinstance(data, dict) else None
+    raw = metadata.get("archive_timestamp") if isinstance(metadata, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 class ThreadFollowCog(commands.Cog):
@@ -199,7 +212,7 @@ class ThreadFollowCog(commands.Cog):
             await self._close(payload.thread_id, CloseAuthorization.from_discord())
             await self._tag_pass()
         elif not archived and not record.is_open:
-            await self._reopen(payload.thread_id, payload.thread)
+            await self._reopen(payload.thread_id, payload.thread, _archive_changed_at(payload.data))
 
     @commands.Cog.listener()
     async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
@@ -254,12 +267,14 @@ class ThreadFollowCog(commands.Cog):
         logger.info("Thread %s put away in Discord (%s)", thread_id, authorization.actor)
         return outcome.state in _CLOSING
 
-    async def _reopen(self, thread_id: int, cached: Any | None) -> None:
+    async def _reopen(
+        self, thread_id: int, cached: Any | None, changed_at: datetime | None = None
+    ) -> None:
         lifecycle = self.lifecycle
         if lifecycle is None:
             return
         try:
-            reopened = await lifecycle.reopen_from_discord(thread_id)
+            reopened = await lifecycle.reopen_from_discord(thread_id, changed_at=changed_at)
         except Exception:
             logger.warning("Could not reopen thread %s", thread_id, exc_info=True)
             return
