@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,7 @@ from claude_discord.cogs.thread_follow import ThreadFollowCog
 from claude_discord.database.models import init_db
 from claude_discord.database.settings_repo import SettingsRepository
 from claude_discord.lifecycle_adapters import build_lifecycle_service
+from claude_discord.session_lifecycle import CloseAuthorization
 from claude_discord.voice_labels import SPOKEN_LABELS, label_key
 from claude_discord.voice_tags import VoiceTagger
 
@@ -61,7 +63,16 @@ def not_found() -> discord.NotFound:
     return discord.NotFound(MagicMock(status=404), "Unknown Channel")
 
 
-def update(thread_id: int, *, archived: bool, locked: bool = False, name: str = "📂 repo"):
+def update(
+    thread_id: int,
+    *,
+    archived: bool,
+    locked: bool = False,
+    name: str = "📂 repo",
+    archive_timestamp: str | None = None,
+):
+    """A THREAD_UPDATE; its archive state last changed now unless said otherwise."""
+    changed = archive_timestamp or datetime.now(UTC).isoformat()
     return RawThreadUpdateEvent(
         {
             "id": str(thread_id),
@@ -73,7 +84,7 @@ def update(thread_id: int, *, archived: bool, locked: bool = False, name: str = 
                 "archived": archived,
                 "locked": locked,
                 "auto_archive_duration": 10080,
-                "archive_timestamp": "2026-09-29T00:00:00+00:00",
+                "archive_timestamp": changed,
             },
         }  # type: ignore[arg-type]
     )
@@ -202,6 +213,30 @@ async def test_unarchive_during_a_person_s_close_is_ignored(world: World) -> Non
     assert record is not None and record.close_pending
     thread.edit.assert_not_awaited()
     assert await world.settings.get(label_key(1)) is None
+
+
+async def test_ebi_s_own_close_is_not_undone_by_the_echo_of_its_rename(world: World) -> None:
+    """Closing renames the thread (dropping its tag), then archives it.
+
+    Discord reports the rename as an update whose archived flag is still false,
+    and it is handled only once the row is closed. That echo describes the
+    thread as it was before the close; taking it for a person bringing the
+    thread back reopened and unarchived every session EBI closed.
+    """
+    await world.repo.save(1, "native-1")
+    await world.settings.set(label_key(1), FIRST)
+    thread = thread_at(1, f"[{FIRST}] 📂 repo")
+    world.bot.get_channel.side_effect = lambda tid: thread if tid == 1 else None
+
+    outcome = await world.cog.lifecycle.close(1, CloseAuthorization.from_user_instruction("drew"))
+    assert outcome.archived and thread.archived is True
+
+    echo = update(1, archived=False, name="📂 repo", archive_timestamp="2026-09-29T00:00:00+00:00")
+    await world.cog.on_raw_thread_update(echo)
+
+    record = await world.repo.get(1)
+    assert record is not None and record.is_closed
+    assert thread.archived is True
 
 
 # -- deleted in Discord -------------------------------------------------------

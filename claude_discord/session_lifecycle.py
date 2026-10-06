@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
@@ -232,6 +233,23 @@ class WrapUpWriter(Protocol):
     async def summarize(self, record: SessionRecord) -> str | None: ...
 
 
+def _predates_close(changed_at: datetime | None, closed_at: str | None) -> bool:
+    """True when Discord's archive-state change happened before the stored close.
+
+    ``closed_at`` is SQLite local time to the second; a change in that same
+    second is not treated as older, so a real reopen is never refused.
+    """
+    if changed_at is None or not closed_at:
+        return False
+    try:
+        closed = datetime.fromisoformat(closed_at).astimezone()
+    except ValueError:
+        return False
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.astimezone()
+    return changed_at < closed
+
+
 def deterministic_wrap_up(record: SessionRecord) -> str:
     """The summary used when no model-assisted wrap-up can be produced.
 
@@ -360,7 +378,9 @@ class SessionLifecycleService:
         async with self._surface_lock(thread_id):
             return await self._reopen(thread_id, backend=backend)
 
-    async def reopen_from_discord(self, thread_id: int) -> bool:
+    async def reopen_from_discord(
+        self, thread_id: int, *, changed_at: datetime | None = None
+    ) -> bool:
         """Reopen ``thread_id``'s session because a person spoke in its thread.
 
         A user message is the one thing that brings a closed session back,
@@ -374,12 +394,19 @@ class SessionLifecycleService:
         itself a message in the thread, and must not cancel the close it
         belongs to. Only a close that Discord itself started gives way, since
         the person being back in the thread is exactly what undoes it.
+
+        ``changed_at`` is when Discord says the thread's archive state last
+        changed. An unarchived report older than the close describes the thread
+        as it was before it: the echo of the tag rename EBI's own close makes
+        just before it archives. It must not reopen the session it closed.
         """
         async with self._surface_lock(thread_id):
             record = await self.repo.get(thread_id)
             if record is None or record.is_open:
                 return False
             if record.close_pending and record.close_authority != _DISCORD_ARCHIVED:
+                return False
+            if _predates_close(changed_at, record.closed_at):
                 return False
             outcome = await self._reopen(thread_id, backend=None)
             return outcome.is_reopened
