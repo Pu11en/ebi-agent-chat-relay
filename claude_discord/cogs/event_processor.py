@@ -40,6 +40,7 @@ from claude_code_core.frontend import (
     StatusKind,
 )
 from claude_code_core.session_repo import SessionRepository
+from claude_code_core.turn_status import turn_outcome
 from claude_code_core.types import ElicitationRequest
 
 from ..claude.types import AskQuestion, MessageType, SessionState, StreamEvent, ToolUseEvent
@@ -667,8 +668,9 @@ class EventProcessor:
                 await self._config.surface.set_status(StatusKind.DONE)
             else:
                 fields = _completion_fields(event, self._config.runner)
+                level, title = turn_outcome(last_assistant_text)
                 await self._config.surface.send_notice(
-                    Notice(level=NoticeLevel.SUCCESS, title="Done", fields=fields)
+                    Notice(level=level, title=title, fields=fields)
                 )
                 await self._config.surface.set_status(StatusKind.DONE)
 
