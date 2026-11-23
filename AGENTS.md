@@ -50,6 +50,8 @@ backward-compatible defaults. Consumers must not copy or subclass cogs to update
   Do not assume `make dev-on` targets the correct service on this host.
 - `docs/harness-round-1-review.md`: current harness-reset scope and checks.
 - `.planning/2026-09-28-agent-os-reset/` in the main checkout: full local audit notes.
+- `.planning/2026-11-23-claude-harness/NOTES.md` in the main checkout: memory guard,
+  plain-folder briefing fix, and what still needs a restart.
 
 ## Release
 
