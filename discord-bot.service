@@ -13,6 +13,13 @@ ExecStartPre=/home/ebi/claude-code-discord-bridge/scripts/pre-start.sh
 ExecStart=/home/ebi/claude-code-discord-bridge/.venv/bin/python -m claude_discord.main
 Restart=always
 RestartSec=10
+# Agents start arbitrary commands inside this unit. With systemd's default
+# (OOMPolicy=stop), one runaway child killed for memory stops the whole bot and
+# cuts off every running session. Keep the bot up and lose only the runaway.
+OOMPolicy=continue
+# Optional, per machine: cap the bot and everything its agents start, so a
+# runaway is killed inside this unit before the host freezes.
+# MemoryMax=75%
 StandardOutput=journal
 StandardError=journal
 
