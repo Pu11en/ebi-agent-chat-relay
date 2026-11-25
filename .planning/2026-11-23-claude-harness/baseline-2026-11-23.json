@@ -1,0 +1,27 @@
+{
+  "measured_at": "2026-11-23T11:04:40",
+  "days": 14,
+  "counts": {
+    "bot_written_turns": 2,
+    "cold_rereads": 14,
+    "confused": 1,
+    "correction": 8,
+    "interruptions": 13,
+    "one_or_two_chars": 8,
+    "person_messages": 126,
+    "restart_resumes": 2,
+    "sessions": 16,
+    "status_check": 1,
+    "turns": 128,
+    "turns_over_150k": 44
+  },
+  "turns_with_usage": 127,
+  "context_tokens_per_turn": {
+    "median": 114769,
+    "mean": 133765,
+    "max": 401370
+  },
+  "share_turns_over_150k": 0.346,
+  "cold_reread_tokens_total": 3069444,
+  "nudges_per_100_person_messages": 0.8
+}

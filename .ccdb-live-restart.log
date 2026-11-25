@@ -1,0 +1,31 @@
+[2026-09-27 06:00:00] go-live armed (voice spoken commands: bot, then voice companion)
+[2026-09-27 06:01:15] in-flight sessions: 2
+[2026-09-27 06:01:35] in-flight sessions: 2
+[2026-09-27 06:01:55] in-flight sessions: 1
+[2026-09-27 06:02:15] in-flight sessions: 1
+[2026-09-27 06:02:35] in-flight sessions: 1
+[2026-09-27 06:02:55] in-flight sessions: 0
+[2026-09-27 06:02:55] restarting ebi-agent-chat-relay.service
+[2026-09-27 06:02:59] bot restart returned 0
+[2026-09-27 06:03:04] api health after restart: 200
+[2026-09-27 06:03:04] restarting drew-ai-voice-transcripts.service
+[2026-09-27 06:03:04] voice companion restart returned 0
+[2026-09-27 06:03:14] voice companion state: active
+[2026-09-27 06:48:56] go-live armed (voice spoken commands: bot, then voice companion)
+[2026-09-27 06:50:11] in-flight sessions: 0
+[2026-09-27 06:50:11] restarting ebi-agent-chat-relay.service
+[2026-09-27 06:50:15] bot restart returned 0
+[2026-09-27 06:50:20] api health after restart: 200
+[2026-09-27 06:50:20] restarting drew-ai-voice-transcripts.service
+[2026-09-27 06:50:20] voice companion restart returned 0
+[2026-09-27 06:50:30] voice companion state: active
+[2026-09-27 07:03:18] go-live armed (voice spoken commands: bot, then voice companion)
+[2026-09-27 07:04:33] in-flight sessions: 1
+[2026-09-27 07:04:53] in-flight sessions: 1
+[2026-09-27 07:05:13] in-flight sessions: 0
+[2026-09-27 07:05:13] restarting ebi-agent-chat-relay.service
+[2026-09-27 07:05:16] bot restart returned 0
+[2026-09-27 07:05:21] api health after restart: 200
+[2026-09-27 07:05:21] restarting drew-ai-voice-transcripts.service
+[2026-09-27 07:05:22] voice companion restart returned 0
+[2026-09-27 07:05:32] voice companion state: active
