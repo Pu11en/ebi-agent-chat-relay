@@ -58,6 +58,7 @@ from claude_code_core.gowork_state import (
     TaskStatus,
     open_build_state,
 )
+from claude_code_core.proc_reap import communicate_or_kill
 
 logger = logging.getLogger(__name__)
 
@@ -523,10 +524,8 @@ async def run_check(
     except OSError as exc:
         return False, f"could not start the check: {exc}"
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, _ = await asyncio.wait_for(communicate_or_kill(proc), timeout)
     except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
         return False, f"the check took longer than {int(timeout)}s"
     tail = "\n".join(out.decode(errors="replace").strip().splitlines()[-15:])
     return proc.returncode == 0, tail
@@ -550,7 +549,7 @@ async def _git(repo_dir: Path, *args: str) -> str | None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    out, _ = await proc.communicate()
+    out, _ = await communicate_or_kill(proc)
     return out.decode(errors="replace") if proc.returncode == 0 else None
 
 

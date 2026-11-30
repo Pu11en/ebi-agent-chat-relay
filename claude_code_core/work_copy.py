@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_code_core.child_env import STRIPPED_ENV_KEYS
+from claude_code_core.proc_reap import communicate_or_kill
 
 DEFAULT_ROOT = Path(
     os.environ.get("CCDB_GOWORK_ROOT", Path.home() / ".local" / "state" / "ccdb" / "gowork")
@@ -73,7 +74,7 @@ async def _git(cwd: Path, *args: str) -> str:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate()
+    out, err = await communicate_or_kill(proc)
     if proc.returncode != 0:
         raise WorkCopyError(f"git {' '.join(args)}: {err.decode(errors='replace').strip()}")
     return out.decode(errors="replace")
@@ -345,9 +346,8 @@ async def _run_check(cwd: Path, argv: list[str], timeout: float = 600.0) -> tupl
     except OSError as exc:
         return False, f"could not start the check: {exc}"
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, _ = await asyncio.wait_for(communicate_or_kill(proc), timeout)
     except TimeoutError:
-        proc.kill()
         return False, "the check took too long"
     text = out.decode(errors="replace")
     return proc.returncode == 0, "\n".join(text.strip().splitlines()[-8:])
