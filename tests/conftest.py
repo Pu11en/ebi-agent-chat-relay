@@ -39,6 +39,30 @@ _LEAKY_PREFIXES = (
 _KEPT = frozenset({"CLAUDE_CODE_ENTRYPOINT"})
 
 
+#: How many tests may pass between full garbage collections (see _collect_garbage).
+_FULL_SWEEP_EVERY = 200
+_tests_since_full_sweep = [_FULL_SWEEP_EVERY]  # the first test does a full sweep
+
+
+def _collect_garbage() -> None:
+    """Collect this test's garbage cheaply; sweep everything every few hundred tests.
+
+    A full ``gc.collect()`` after each of ~6,400 tests walked every imported
+    module, class and test item each time and made the suite ~7x slower (about
+    0.25s per test on CI). After each collection the surviving heap is frozen,
+    so the next test's collection walks only objects created since — where its
+    leaked cycles live. Every ``_FULL_SWEEP_EVERY`` tests the heap is unfrozen
+    and fully collected, so garbage that outlived its test (and any leak in it)
+    is still found. Nothing is ignored; only the walk is shorter.
+    """
+    _tests_since_full_sweep[0] += 1
+    if _tests_since_full_sweep[0] >= _FULL_SWEEP_EVERY:
+        _tests_since_full_sweep[0] = 0
+        gc.unfreeze()
+    gc.collect()
+    gc.freeze()
+
+
 @pytest.fixture(autouse=True)
 def _async_failure_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Attribute unhandled asyncio failures to the test that created them.
@@ -78,7 +102,7 @@ def _async_failure_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     tasks.clear()
     # Flush fixture/mock cycles while pytest's warning/unraisable hooks are still
     # installed. The warning policy below does not suppress unrelated warnings.
-    gc.collect()
+    _collect_garbage()
     if errors:
         pytest.fail("Unexpected asynchronous failure(s):\n" + "\n".join(errors), pytrace=False)
 
