@@ -9,7 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- The finished-turn notice reads "Waiting on you" (orange) when the reply ends with a
+  question, instead of always "Done". Decided from the reply text only, no model call.
+- `scripts/usage_baseline.py`: counts tokens per turn, uncached re-reads, turns past
+  150k tokens and nudge messages for Discord-run Claude sessions, for before/after checks.
+
+### Fixed
+
+- A session whose assigned folder is a plain parent folder, not a Git checkout, is no
+  longer ordered to create a Git worktree there when another session shares it. It is
+  told to keep `git init` and worktrees out of the folder and to apply the worktree
+  rules inside the project it actually works on. Git checkouts are briefed as before.
+- `discord-bot.service` sets `OOMPolicy=continue`: one agent command killed for
+  memory no longer stops the bot and every running session with it.
 
 ## [4.2.0] - 2026-09-28
 

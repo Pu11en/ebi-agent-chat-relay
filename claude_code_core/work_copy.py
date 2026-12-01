@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_code_core.child_env import STRIPPED_ENV_KEYS
+from claude_code_core.proc_reap import communicate_or_kill
 
 DEFAULT_ROOT = Path(
     os.environ.get("CCDB_GOWORK_ROOT", Path.home() / ".local" / "state" / "ccdb" / "gowork")
@@ -73,10 +74,35 @@ async def _git(cwd: Path, *args: str) -> str:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate()
+    out, err = await communicate_or_kill(proc)
     if proc.returncode != 0:
         raise WorkCopyError(f"git {' '.join(args)}: {err.decode(errors='replace').strip()}")
     return out.decode(errors="replace")
+
+
+_NAME_ATTEMPTS = 5
+
+
+async def _add_stamped_worktree(repo: Path, slug: str, root: Path | None) -> tuple[str, Path]:
+    """Add a worktree named by the current second; if that name is taken, use the next.
+
+    The per-second name is part of the saved record's validated shape, so a clash
+    waits for a new second rather than inventing a different format.
+    """
+    for attempt in range(_NAME_ATTEMPTS):
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        branch = f"gowork/{slug}-{stamp}"
+        path = (root or DEFAULT_ROOT) / f"{repo.name}-{slug}-{stamp}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            await _git(repo, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
+        except WorkCopyError as exc:
+            if "already exists" not in str(exc) or attempt == _NAME_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(1.0 - datetime.datetime.now().microsecond / 1_000_000)
+            continue
+        return branch, path
+    raise WorkCopyError("no free work-copy name")  # pragma: no cover - loop always returns
 
 
 async def create_work_copy(
@@ -90,12 +116,8 @@ async def create_work_copy(
     except ValueError as exc:
         raise WorkCopyError(f"the plan is not inside {repo}") from exc
 
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     slug = _SLUG_RE.sub("-", plan.stem.lower()).strip("-")[:40] or "plan"
-    branch = f"gowork/{slug}-{stamp}"
-    path = (root or DEFAULT_ROOT) / f"{repo.name}-{slug}-{stamp}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    await _git(repo, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
+    branch, path = await _add_stamped_worktree(repo, slug, root)
 
     copy_plan = path / rel
     content = plan.read_bytes()
@@ -114,12 +136,8 @@ async def create_project_copy(repo_dir: Path, *, label: str, root: Path | None =
     still have a path; nothing is written into the project.
     """
     repo = Path((await _git(repo_dir, "rev-parse", "--show-toplevel")).strip()).resolve()
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     slug = _SLUG_RE.sub("-", label.lower()).strip("-")[:40] or "project"
-    branch = f"gowork/{slug}-{stamp}"
-    path = (root or DEFAULT_ROOT) / f"{repo.name}-{slug}-{stamp}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    await _git(repo, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
+    branch, path = await _add_stamped_worktree(repo, slug, root)
     return WorkCopy(source_repo=repo, path=path, branch=branch, plan_path=path)
 
 
@@ -328,9 +346,8 @@ async def _run_check(cwd: Path, argv: list[str], timeout: float = 600.0) -> tupl
     except OSError as exc:
         return False, f"could not start the check: {exc}"
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        out, _ = await asyncio.wait_for(communicate_or_kill(proc), timeout)
     except TimeoutError:
-        proc.kill()
         return False, "the check took too long"
     text = out.decode(errors="replace")
     return proc.returncode == 0, "\n".join(text.strip().splitlines()[-8:])

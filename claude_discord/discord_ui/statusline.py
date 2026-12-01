@@ -13,6 +13,7 @@ import logging
 import os
 import re
 
+from claude_code_core.proc_reap import communicate_or_kill
 from claude_code_core.win_subprocess import NO_WINDOW
 
 logger = logging.getLogger(__name__)
@@ -130,8 +131,9 @@ async def render_statusline(
             stderr=asyncio.subprocess.DEVNULL,
             **NO_WINDOW,
         )
+        # A timed-out command is killed and reaped, never left running.
         stdout, _ = await asyncio.wait_for(
-            proc.communicate(json_input.encode()),
+            communicate_or_kill(proc, json_input.encode()),
             timeout=timeout,
         )
         raw = stdout.decode(errors="replace")

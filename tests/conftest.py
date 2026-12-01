@@ -6,8 +6,12 @@ Class-level fixtures with the same name take precedence (pytest scoping rules).
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import sys
-from collections.abc import Iterator
+import traceback
+from collections.abc import Coroutine, Iterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -21,8 +25,86 @@ from claude_discord.claude.types import MessageType, StreamEvent
 #: on the machine the bot runs on — 45 of them did. Sanitizing here makes a local
 #: run mean the same thing as CI; a test that wants a value sets it with
 #: monkeypatch.setenv.
-_LEAKY_PREFIXES = ("CCDB_", "DISCORD_", "CLAUDE_", "ANTHROPIC_", "CODEX_", "ZAI_", "DEEPSEEK_")
+_LEAKY_PREFIXES = (
+    "CCDB_",
+    "DISCORD_",
+    "CLAUDE_",
+    "ANTHROPIC_",
+    "CODEX_",
+    "ZAI_",
+    "DEEPSEEK_",
+    # The instance cogs read these; a session started by the bot inherits them.
+    "EBIBOT_",
+)
 _KEPT = frozenset({"CLAUDE_CODE_ENTRYPOINT"})
+
+
+#: How many tests may pass between full garbage collections (see _collect_garbage).
+_FULL_SWEEP_EVERY = 200
+_tests_since_full_sweep = [_FULL_SWEEP_EVERY]  # the first test does a full sweep
+
+
+def _collect_garbage() -> None:
+    """Collect this test's garbage cheaply; sweep everything every few hundred tests.
+
+    A full ``gc.collect()`` after each of ~6,400 tests walked every imported
+    module, class and test item each time and made the suite ~7x slower (about
+    0.25s per test on CI). After each collection the surviving heap is frozen,
+    so the next test's collection walks only objects created since — where its
+    leaked cycles live. Every ``_FULL_SWEEP_EVERY`` tests the heap is unfrozen
+    and fully collected, so garbage that outlived its test (and any leak in it)
+    is still found. Nothing is ignored; only the walk is shorter.
+    """
+    _tests_since_full_sweep[0] += 1
+    if _tests_since_full_sweep[0] >= _FULL_SWEEP_EVERY:
+        _tests_since_full_sweep[0] = 0
+        gc.unfreeze()
+    gc.collect()
+    gc.freeze()
+
+
+@pytest.fixture(autouse=True)
+def _async_failure_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Attribute unhandled asyncio failures to the test that created them.
+
+    Keep task references until teardown: otherwise a retained failed task can
+    escape detection until process exit, after pytest has reported success.
+    The task's _log_traceback flag is asyncio's own unhandled-exception marker;
+    awaiting a failure or reading its exception clears it. Do not fail expected
+    errors that the test/application actually retrieved.
+    """
+    tasks: list[asyncio.Task[Any]] = []
+    errors: list[str] = []
+    original_create = asyncio.BaseEventLoop.create_task
+    original_handler = asyncio.BaseEventLoop.call_exception_handler
+
+    def create_task(
+        loop: asyncio.BaseEventLoop, coro: Coroutine[Any, Any, Any], **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        task = original_create(loop, coro, **kwargs)
+        tasks.append(task)
+        return task
+
+    def handle_exception(loop: asyncio.BaseEventLoop, context: dict[str, Any]) -> None:
+        error = context.get("exception")
+        detail = "".join(traceback.format_exception(error)) if error else repr(context)
+        errors.append(f"{context.get('message', 'Asyncio failure')}: {detail}")
+        original_handler(loop, context)
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "create_task", create_task)
+    monkeypatch.setattr(asyncio.BaseEventLoop, "call_exception_handler", handle_exception)
+    yield
+    for task in tasks:
+        if task.done() and not task.cancelled() and getattr(task, "_log_traceback", False):
+            error = task.exception()
+            if error is not None:
+                errors.append(f"{task.get_name()}: {''.join(traceback.format_exception(error))}")
+    tasks.clear()
+    # Flush fixture/mock cycles while pytest's warning/unraisable hooks are still
+    # installed. The warning policy below does not suppress unrelated warnings.
+    _collect_garbage()
+    if errors:
+        pytest.fail("Unexpected asynchronous failure(s):\n" + "\n".join(errors), pytrace=False)
 
 
 @pytest.fixture(autouse=True)
