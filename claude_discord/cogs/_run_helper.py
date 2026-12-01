@@ -53,6 +53,7 @@ from ..discord_ui.ask_handler import collect_ask_answers
 from ..discord_ui.embeds import error_embed, timeout_embed
 from ..lounge import build_lounge_prompt
 from ..pr_completion_gate import GitHubPrCompletionGate, build_completion_prompt
+from ..spawn_hint import build_spawn_hint
 from .event_processor import EventProcessor, _backend_name_from_runner
 from .run_config import RunConfig
 
@@ -353,6 +354,14 @@ async def _build_system_context(config: RunConfig) -> str | None:
             parts.append(
                 build_close_hint(
                     thread_id=config.surface.thread_key, actor_id=config.notify_user_id
+                )
+            )
+            # How to start another session when asked (like Zed's launcher).
+            parts.append(
+                build_spawn_hint(
+                    thread_id=config.surface.thread_key,
+                    actor_id=config.notify_user_id,
+                    working_dir=str(config.runner.working_dir),
                 )
             )
 
