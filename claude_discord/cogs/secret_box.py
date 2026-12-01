@@ -49,13 +49,14 @@ class SecretModal(discord.ui.Modal):
         try:
             save_secret(self.secret_name, self.value.value)
         except (ValueError, OSError) as exc:
-            logger.warning("secret box: couldn't save %s: %s", self.secret_name, type(exc).__name__)
+            # Neither the value nor its name goes to the log; the kind of error is enough.
+            logger.warning("secret box: a save failed (%s)", type(exc).__name__)
             await interaction.response.send_message(
                 f"Couldn't save it: {exc if isinstance(exc, ValueError) else 'disk error'}",
                 ephemeral=True,
             )
             return
-        logger.info("secret box: saved %s", self.secret_name)
+        logger.info("secret box: one value saved")
         await interaction.response.send_message(
             f"-# 🔒 **{self.secret_name}** saved privately. It isn't in the chat.",
         )
