@@ -688,6 +688,12 @@ async def setup_bridge(
     await bot.add_cog(TaskLoopCog(bot, allowed_user_ids=allowed_user_ids))
     logger.info("Registered TaskLoopCog")
 
+    # --- SecretBoxCog (auto-enabled; 🔒 pop-up so passwords never go in chat) ---
+    from .cogs.secret_box import SecretBoxCog
+
+    await bot.add_cog(SecretBoxCog(bot, allowed_user_ids=allowed_user_ids))
+    logger.info("Registered SecretBoxCog")
+
     # --- CollisionWatchCog (auto-enabled; no-op until two sessions overlap) ---
     await bot.add_cog(
         CollisionWatchCog(

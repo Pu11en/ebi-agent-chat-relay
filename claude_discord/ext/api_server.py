@@ -622,6 +622,7 @@ class ApiServer:
         )
         # Session spawn route
         self.app.router.add_post("/api/spawn", self.spawn)
+        self.app.router.add_post("/api/secrets/request", self.request_secret)
         # Sequential task loop (fresh session per plan task)
         self.app.router.add_post("/api/loops", self.start_task_loop)
         # Authenticated external ingest route (browser extension / webhooks)
@@ -2815,6 +2816,57 @@ class ApiServer:
                 "thread_name": getattr(channel, "name", None),
                 "messages": [_serialize_thread_message(m) for m in messages],
             }
+        )
+
+    async def request_secret(self, request: web.Request) -> web.Response:
+        """POST /api/secrets/request — post a 🔒 button so the person can hand over a secret.
+
+        The value goes through a Discord pop-up into a 0600 file; it never appears in
+        chat, in this API or in logs.
+
+        Body (JSON):
+            thread_id: The thread (or channel) to post the button in (required).
+            name: Secret name, e.g. ``WP_ADMIN_PASSWORD`` (required; normalised to
+                upper case, letters, digits and _).
+            why: A few words on what it is for (optional).
+
+        Returns (201): ``{"status": "posted", "name": "...", "path": "...",
+        "saved": false}`` — poll for *path* to exist; read it only inside a command.
+        """
+        try:
+            data = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        from ..secret_box import normalize_name, secret_path
+
+        name = normalize_name(str(data.get("name") or ""))
+        if name is None:
+            return web.json_response(
+                {"error": "name must be letters, digits or _ (e.g. WP_ADMIN_PASSWORD)"},
+                status=400,
+            )
+        try:
+            channel_id = int(data.get("thread_id"))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        cog: Any = self.bot.cogs.get("SecretBoxCog")
+        if cog is None:
+            return web.json_response({"error": "SecretBoxCog is not loaded"}, status=503)
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except Exception:
+                return web.json_response({"error": "thread not found"}, status=404)
+        try:
+            await cog.request(channel, name, str(data.get("why") or ""))
+        except Exception:
+            logger.warning("secret box: couldn't post the button", exc_info=True)
+            return web.json_response({"error": "couldn't post the button"}, status=502)
+        path = secret_path(name)
+        return web.json_response(
+            {"status": "posted", "name": name, "path": str(path), "saved": path.exists()},
+            status=201,
         )
 
     async def spawn(self, request: web.Request) -> web.Response:

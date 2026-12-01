@@ -121,6 +121,7 @@ _HELP_CATEGORY: dict[str, str | None] = {
     "sync-settings": "📌 Session",
     "gowork": "📌 Session",  # run the plan one task at a time, fresh session each
     "build": "📌 Session",  # interview → plan → the /gowork team builds it
+    "secret": "📌 Session",  # save a password privately via a pop-up
     "stopwork": "📌 Session",
     "model": "🤖 Model",
     "switch": "🤖 Model",
