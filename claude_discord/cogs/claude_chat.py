@@ -120,6 +120,7 @@ _HELP_CATEGORY: dict[str, str | None] = {
     "sync-sessions": "📌 Session",
     "sync-settings": "📌 Session",
     "gowork": "📌 Session",  # run the plan one task at a time, fresh session each
+    "build": "📌 Session",  # interview → plan → the /gowork team builds it
     "stopwork": "📌 Session",
     "model": "🤖 Model",
     "switch": "🤖 Model",

@@ -84,6 +84,7 @@ from claude_code_core.task_loop import (
     goal_interview_prompt,
     group_prompt,
     hard_step_prompt,
+    interview_plan_filename,
     is_looks_good,
     list_plans,
     list_plans_across,
@@ -97,6 +98,7 @@ from claude_code_core.task_loop import (
     parse_check_results,
     parse_groups,
     parse_hard,
+    parse_interview_plan,
     parse_new_steps,
     parse_pick,
     parse_review,
@@ -104,6 +106,7 @@ from claude_code_core.task_loop import (
     parse_status,
     plan_check_command,
     plan_goal,
+    plan_interview_prompt,
     project_for_thread,
     project_of,
     review_step_prompt,
@@ -186,6 +189,10 @@ GOAL_AUTO_ROUNDS = 3
 INTERVIEW_TIMEOUT_SECONDS = 240
 #: The goal interview: up to 5 questions, the approval, and a couple of changes.
 GOAL_INTERVIEW_ROUNDS = 9
+#: The build interview (/build): up to 7 questions, the draft, a few changes.
+PLAN_INTERVIEW_ROUNDS = 14
+#: Words that end the build interview without a plan.
+_STOP_INTERVIEW_RE = re.compile(r"^\s*(stop|cancel|never ?mind|quit)\b[\s!.]*$", re.I)
 #: Replies to a usage limit that mean "wait for it to reset".
 _WAIT_WORDS = {"wait", "a", "wait for it", "wait for reset", "same", "later"}
 
@@ -672,6 +679,25 @@ async def resolve_repo(plan_path: Path) -> Path:
     out, _ = await proc.communicate()
     if proc.returncode != 0 or not out.strip():
         raise ValueError(f"the plan must live inside a git repository: {plan_path}")
+    return Path(out.decode().strip())
+
+
+async def git_toplevel(path: Path) -> Path | None:
+    """The git repository containing *path*, or None (not a folder, or no git)."""
+    if not path.is_dir():
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "-C",
+        str(path),
+        "rev-parse",
+        "--show-toplevel",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    out, _ = await proc.communicate()
+    if proc.returncode != 0 or not out.strip():
+        return None
     return Path(out.decode().strip())
 
 
@@ -1443,7 +1469,7 @@ class TaskLoopCog(commands.Cog):
             if running.queued:
                 asyncio.get_running_loop().create_task(self._advance_queue())
 
-    async def _interview_ai(self, prompt: str, cwd: Path) -> str | None:
+    async def _interview_ai(self, prompt: str, cwd: Path, *, research: bool = False) -> str | None:
         """One goal-interview turn: a mid-level Claude reading the build's copy.
 
         A one-shot CLI call, not a thread session, so the planning thread's own
@@ -1462,6 +1488,19 @@ class TaskLoopCog(commands.Cog):
                 "-p",
                 "--model",
                 "sonnet",
+                # The build interview may look up the best-proven way to build it.
+                # Web pages can carry instructions, so that run can never edit files
+                # or run commands, whatever the machine's permission mode says.
+                *(
+                    [
+                        "--allowedTools",
+                        "WebSearch,WebFetch",
+                        "--disallowedTools",
+                        "Bash,Edit,Write,NotebookEdit",
+                    ]
+                    if research
+                    else []
+                ),
                 "--",
                 prompt,
                 cwd=str(cwd),
@@ -1470,7 +1509,8 @@ class TaskLoopCog(commands.Cog):
                 env=env,
             )
             try:
-                out, _err = await asyncio.wait_for(proc.communicate(), INTERVIEW_TIMEOUT_SECONDS)
+                limit = INTERVIEW_TIMEOUT_SECONDS * (2 if research else 1)
+                out, _err = await asyncio.wait_for(proc.communicate(), limit)
             except TimeoutError:
                 proc.kill()
                 await proc.communicate()
@@ -1541,6 +1581,79 @@ class TaskLoopCog(commands.Cog):
             if reply is None:
                 return
             history.append((detail, reply))
+
+    async def _plan_interview(
+        self, channel: Any, project: Path, idea: str, notify_user_id: int | None
+    ) -> Path | None:
+        """/build: interview the person until a plan is approved, then save it.
+
+        Each round is a fresh one-shot AI (like the goal interview) that reads the
+        project and asks one lettered question; the conversation travels in the
+        prompt. The approved plan goes to ``docs/plans/`` in the project, untracked:
+        the build copies it into its own work copy. None when the person stops,
+        stops answering, or the AI can't produce a plan.
+        """
+        channel_id = getattr(channel, "id", 0)
+        mention = f"<@{notify_user_id}> " if notify_user_id else ""
+        history: list[tuple[str, str]] = []
+        nudged = False
+        for _ in range(PLAN_INTERVIEW_ROUNDS):
+            text = await self._interview_ai(
+                plan_interview_prompt(project, idea, history), project, research=True
+            )
+            if not text:
+                with contextlib.suppress(discord.HTTPException):
+                    await channel.send("-# ⚠️ The interviewer AI didn't answer; no plan yet.")
+                return None
+            plan_text = parse_interview_plan(text)
+            if plan_text is not None:
+                plans_dir = project / "docs" / "plans"
+                plans_dir.mkdir(parents=True, exist_ok=True)
+                today = datetime.date.today().isoformat()
+                path = plans_dir / interview_plan_filename(plan_text, today)
+                if path.exists():
+                    path = path.with_name(f"{path.stem}-{len(history)}{path.suffix}")
+                path.write_text(plan_text, encoding="utf-8")
+                _done, todo = count_tasks(plan_text)
+                with contextlib.suppress(discord.HTTPException):
+                    await channel.send(
+                        f"📋 Plan saved: `{path.relative_to(project)}` · {todo} steps."
+                    )
+                return path
+            status, detail = parse_status(text)
+            if status != Status.ASK or not detail:
+                if nudged:
+                    with contextlib.suppress(discord.HTTPException):
+                        await channel.send("-# ⚠️ The interview got stuck; no plan yet.")
+                    return None
+                nudged = True
+                history.append(
+                    (
+                        "(your last reply had neither an ASK line nor a PLAN-START plan)",
+                        "Ask your next question with lettered choices and end with `ASK: …`, "
+                        "or give the approved plan.",
+                    )
+                )
+                continue
+            question = text[: text.rfind("ASK:")].strip()
+            body = f"{question}\n\n**{detail}**" if question else f"**{detail}**"
+            chunks = _chunks(f"{mention}{body}".splitlines())
+            for chunk in chunks:
+                with contextlib.suppress(discord.HTTPException):
+                    await channel.send(chunk)
+            reply = await self.wait_for_reply(channel_id, timeout=ASK_TIMEOUT_SECONDS)
+            if reply is None:
+                return None
+            if _STOP_INTERVIEW_RE.match(reply):
+                with contextlib.suppress(discord.HTTPException):
+                    await channel.send("-# Okay, stopped. No plan was saved.")
+                return None
+            # The next round is a fresh AI: it needs the draft it showed, not just the
+            # question line, to write the same plan on approval.
+            history.append((body[:3000], reply))
+        with contextlib.suppress(discord.HTTPException):
+            await channel.send("-# ⚠️ That took too many rounds; no plan was saved.")
+        return None
 
     async def _missing_steps(self, running: _Running, fails: list[str]) -> list[str]:
         """When the goal's done test failed, ask a fresh session which steps are missing."""
@@ -3857,6 +3970,53 @@ class TaskLoopCog(commands.Cog):
             + ". "
             f"Worker thread: {thread.mention}",
         )
+
+    @app_commands.command(
+        name="build", description="Tell me what to build: I ask questions, plan it, then build it"
+    )
+    @app_commands.describe(idea="What you want built, in your own words (optional)")
+    async def build(self, interaction: discord.Interaction, idea: str | None = None) -> None:
+        if not self._authorized(interaction.user.id):
+            await interaction.response.send_message("Not authorized.", ephemeral=True)
+            return
+        channel = interaction.channel
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if not isinstance(parent, discord.TextChannel):
+            await interaction.response.send_message(
+                "Run this in a text channel or one of its threads.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(thinking=True)
+        project = await self._thread_project(channel)
+        repo = await git_toplevel(project) if project is not None else None
+        if repo is None:
+            await self._reply(
+                interaction,
+                "This thread isn't in a project folder with git yet, so there's nowhere "
+                "to build. Start a session in the project first (or `/cd` to it), then "
+                "run `/build` there.",
+            )
+            return
+        await self._reply(
+            interaction,
+            f"🧭 Let's plan it for **{repo.name}**. I'll ask a few quick questions, "
+            "one at a time. Type a letter or your own words; type **stop** to end.",
+        )
+        plan = await self._plan_interview(channel, repo, idea or "", interaction.user.id)
+        if plan is None:
+            return
+        try:
+            thread = await self.start_asking(channel, str(plan), notify_user_id=interaction.user.id)
+        except BuildAlreadyRunningError as exc:
+            await self._reply(interaction, f"ℹ️ {exc}. The plan is saved for later.")
+            return
+        except (ValueError, RuntimeError) as exc:
+            await self._reply(
+                interaction, f"The plan is saved, but the build couldn't start: {exc}"
+            )
+            return
+        if thread is not None:
+            await self._reply(interaction, f"🔁 Building it. Follow along in {thread.mention}.")
 
     @app_commands.command(name="stopwork", description="Stop /gowork after the current task")
     async def stopwork(self, interaction: discord.Interaction) -> None:
