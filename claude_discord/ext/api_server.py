@@ -528,6 +528,10 @@ class ApiServer:
         # Loop/rate brake for thread-to-thread relays. Process-local by design:
         # after a restart there are no in-flight relay chains to protect.
         self.relay_guard = RelayGuard()
+        # One goal-card update at a time per thread, so two PUTs on a new thread
+        # cannot post two cards or drop a finished item. Grows by one small lock
+        # per thread that ever set a card.
+        self._goal_locks: dict[int, asyncio.Lock] = {}
         # Verdicts the Jester snapshot fetched for threads the bot's cache does
         # not hold (archived, gone, never seen), by thread id, with the monotonic
         # deadline after which the thread is asked again. Bounded by the number
@@ -623,6 +627,8 @@ class ApiServer:
         # Session spawn route
         self.app.router.add_post("/api/spawn", self.spawn)
         self.app.router.add_post("/api/secrets/request", self.request_secret)
+        self.app.router.add_get("/api/threads/{thread_id}/goal", self.get_goal_card)
+        self.app.router.add_put("/api/threads/{thread_id}/goal", self.put_goal_card)
         # Sequential task loop (fresh session per plan task)
         self.app.router.add_post("/api/loops", self.start_task_loop)
         # Authenticated external ingest route (browser extension / webhooks)
@@ -2868,6 +2874,100 @@ class ApiServer:
             {"status": "posted", "name": name, "path": str(path), "saved": path.exists()},
             status=201,
         )
+
+    async def get_goal_card(self, request: web.Request) -> web.Response:
+        """GET /api/threads/{thread_id}/goal — the thread's goal card, or 404."""
+        from ..goal_card import load_goal_card
+
+        if self.settings_repo is None:
+            return web.json_response({"error": "no settings store"}, status=503)
+        try:
+            thread_id = int(request.match_info["thread_id"])
+        except ValueError:
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        card = await load_goal_card(self.settings_repo, thread_id)
+        if card is None:
+            return web.json_response({"error": "no goal card"}, status=404)
+        return web.json_response({"card": card.public()})
+
+    async def put_goal_card(self, request: web.Request) -> web.Response:
+        """PUT /api/threads/{thread_id}/goal — set or update the thread's pinned goal card.
+
+        Body (JSON): ``purpose``, ``in_scope``, ``done_when`` (all required the first
+        time, each optional afterwards), ``done`` (list, replaces the finished items)
+        and ``add_done`` (one finished item to append). The first call posts the card
+        in the thread and pins it; later calls edit that message (posting a fresh one
+        if it was deleted). A failed pin is reported and retried on the next update.
+        Updates to one thread run one at a time.
+
+        Returns (200): ``{"status": "saved", "card": {...}, "pinned": bool}``.
+        """
+        if self.settings_repo is None:
+            return web.json_response({"error": "no settings store"}, status=503)
+        try:
+            thread_id = int(request.match_info["thread_id"])
+        except ValueError:
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        try:
+            data = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        lock = self._goal_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            return await self._update_goal_card(thread_id, data)
+
+    async def _update_goal_card(self, thread_id: int, data: dict[str, Any]) -> web.Response:
+        import discord as _discord
+
+        from ..goal_card import goal_card_message, load_goal_card, merge_update, save_goal_card
+
+        assert self.settings_repo is not None  # put_goal_card checked
+        current = await load_goal_card(self.settings_repo, thread_id)
+        card, error = merge_update(current, data)
+        if card is None:
+            return web.json_response({"error": error}, status=400)
+
+        thread = self.bot.get_channel(thread_id)
+        if thread is None:
+            try:
+                thread = await self.bot.fetch_channel(thread_id)
+            except Exception:
+                return web.json_response({"error": "thread not found"}, status=404)
+        if not isinstance(thread, _discord.Thread):
+            return web.json_response({"error": "goal cards live in threads"}, status=400)
+
+        text = goal_card_message(card)
+        # The card is agent-written text: it must never ping anyone.
+        quiet = _discord.AllowedMentions.none()
+        message = None
+        if card.message_id is not None:
+            try:
+                message = await thread.fetch_message(card.message_id)
+                await message.edit(content=text, allowed_mentions=quiet)
+            except _discord.NotFound:
+                message = None
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't edit thread %d's card", thread_id)
+                return web.json_response({"error": "couldn't edit the card"}, status=502)
+        if message is None:
+            try:
+                message = await thread.send(text, allowed_mentions=quiet)
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't post in thread %d", thread_id)
+                return web.json_response({"error": "couldn't post the card"}, status=502)
+            card.message_id = message.id
+            card.pinned = False
+        if not card.pinned:
+            # Retried on every update until it works (e.g. a missing permission fixed).
+            try:
+                await message.pin(reason="Session goal card")
+                card.pinned = True
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't pin in thread %d", thread_id)
+        await save_goal_card(self.settings_repo, thread_id, card)
+        return web.json_response({"status": "saved", "card": card.public(), "pinned": card.pinned})
 
     async def spawn(self, request: web.Request) -> web.Response:
         """POST /api/spawn — create a new Discord thread and optionally start Claude Code.
