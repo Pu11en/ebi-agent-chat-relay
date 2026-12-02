@@ -30,7 +30,9 @@ def test_hint_only_applies_when_asked_and_opens_a_helper():
     assert '"empty": true' in hint
     # Session families: a sub-job is an opt-in ↳ helper that closes itself when done;
     # leaving the role out keeps a separate, long-lived session.
-    assert "↳" in hint and "closes itself" in hint
+    assert "closes itself" in hint and "<the job in plain words>" in hint
+    # Helpers add hands, they never park the conversation (Drew, 1 Dec 2026).
+    assert "isn't waiting on" in hint and "keep talking here" in hint
     assert '"role": "helper"' in hint and '"done_when"' in hint
 
 
