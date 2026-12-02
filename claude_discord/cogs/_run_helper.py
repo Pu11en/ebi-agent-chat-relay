@@ -336,12 +336,11 @@ async def _build_system_context(config: RunConfig) -> str | None:
             f"{wd}/{marker}; the bot attaches it when you finish.\n"
             "When local instructions require a substantial written deliverable, "
             "save a Markdown file and list it there.\n\n"
-            "## Answer short by default — cards only when asked\n"
-            "Use plain English and explain the result in chat; the user has not "
-            "read your files. Do not create cards unless they ask for a plan, "
-            "handoff, document or full details. Requested Markdown cards use "
-            "# Title and ## sections; include all requested details. "
-            "Ask a question only when their answer is needed."
+            "## Replies\n"
+            "Explain the result in chat; the person may not open your files. "
+            "Keep it short unless they ask for detail; write a document only when "
+            "they ask for one. Their instruction files decide when to ask "
+            "questions and how to format replies."
         )
 
     # Project catalog: only the invocation hint, never the projects. The hint
