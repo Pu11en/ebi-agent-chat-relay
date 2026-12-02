@@ -60,6 +60,8 @@ HELPER_TITLE_PREFIXES: tuple[str, ...] = (
     HANDOFF_THREAD_PREFIX,
     # Helper sessions a main session opened (session families): "↳ usopp: …".
     "↳",
+    "helper for ",
+    "helper: ",
 )
 
 #: How many threads one bulk pass may look up and retitle.

@@ -30,7 +30,9 @@ logger = logging.getLogger(__name__)
 
 #: Title prefix of a helper thread. Listed in ``voice_tags.HELPER_TITLE_PREFIXES``
 #: so main sessions keep the spoken One Piece names.
-CHILD_PREFIX = "↳"
+CHILD_PREFIX = "helper for"
+#: Helpers opened before 1 Dec 2026 were titled "↳ <tag>: …"; still recognized.
+LEGACY_CHILD_PREFIX = "↳"
 
 #: The workflow id a helper's own close-on-done is recorded under.
 FAMILY_WORKFLOW_ID = "session-family"
@@ -83,12 +85,16 @@ class _Store(Protocol):
 
 
 def child_title(short: str, parent_label: str | None) -> str:
-    """``↳ <parent tag>: <short title>``, within Discord's 100-character limit."""
+    """``helper for <parent tag>: <short title>``, within Discord's 100-character limit.
+
+    Plain words, not an arrow: Drew read "↳ simple Dot (Main Base)" as if the helper
+    were Main Base itself (1 Dec 2026).
+    """
     base = " ".join(strip_title_tag(short or "").split())
-    if base.startswith(CHILD_PREFIX):
+    if base.startswith((CHILD_PREFIX, "helper:", LEGACY_CHILD_PREFIX)):
         return base[:MAX_THREAD_NAME]
-    base = base[:MAX_SHORT_TITLE].rstrip() or "helper"
-    prefix = f"{CHILD_PREFIX} {parent_label}: " if parent_label else f"{CHILD_PREFIX} "
+    base = base[:MAX_SHORT_TITLE].rstrip() or "a side job"
+    prefix = f"{CHILD_PREFIX} {parent_label}: " if parent_label else "helper: "
     return (prefix + base)[:MAX_THREAD_NAME]
 
 
@@ -300,7 +306,8 @@ def recently_closed(members: list[FamilyMember], *, now: dt.datetime | None = No
 
 _PARENT = """\
 ## Your helper sessions
-This is a main session. Open helpers (they show as ↳ threads under it):
+This is a main session. Open helpers (titled \"helper for …\"; they work in parallel, \
+so keep this conversation going):
 {rows}
 Look at them: `curl -s "$CCDB_API_URL/api/threads/{thread_id}/children" \
 -H "Authorization: Bearer $CCDB_API_SECRET"`.

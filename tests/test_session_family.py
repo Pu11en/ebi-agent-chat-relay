@@ -60,21 +60,26 @@ async def store(db_path: str) -> SettingsRepository:
 
 
 class TestTitle:
+    """Plain words, not an arrow (Drew, 1 Dec 2026: "↳ simple Dot (Main Base)" read as
+    if the helper were Main Base itself, and the arrow meant nothing to him)."""
+
     def test_child_title_names_the_parent_tag(self) -> None:
-        assert child_title("fix the login page", "usopp") == "↳ usopp: fix the login page"
+        assert child_title("fix the login page", "usopp") == "helper for usopp: fix the login page"
 
     def test_without_a_parent_tag(self) -> None:
-        assert child_title("fix login", None) == "↳ fix login"
+        assert child_title("fix login", None) == "helper: fix login"
 
     def test_already_prefixed_is_kept(self) -> None:
-        assert child_title("↳ usopp: x", "nami") == "↳ usopp: x"
+        assert child_title("helper for usopp: x", "nami") == "helper for usopp: x"
+        assert child_title("↳ usopp: x", "nami") == "↳ usopp: x", "older helpers keep theirs"
 
     def test_bounded_and_single_line(self) -> None:
         title = child_title("a\nb " + "z" * 300, "usopp")
         assert "\n" not in title and len(title) <= 100
 
     def test_helper_titles_do_not_take_owner_words(self) -> None:
-        assert VoiceTagger.is_helper_title("↳ usopp: fix login")
+        assert VoiceTagger.is_helper_title("helper for usopp: fix login")
+        assert VoiceTagger.is_helper_title("[nami] helper for usopp: fix login")
         assert VoiceTagger.is_helper_title("[nami] ↳ usopp: fix login")
         assert not VoiceTagger.is_helper_title("[usopp] Discord bot")
 
@@ -333,7 +338,7 @@ async def fx(db_path: str):
 
     spawned = MagicMock(spec=discord.Thread)
     spawned.id = CHILD_A
-    spawned.name = "↳ usopp: Plan the digest"
+    spawned.name = "helper for usopp: Plan the digest"
     spawned.edit = AsyncMock()
 
     async def spawn_session(channel, prompt, *, thread_name=None, **kwargs):
@@ -381,12 +386,12 @@ class TestSpawn:
         )
         assert resp.status == 201
         kwargs = fx.cog.spawn_session.await_args.kwargs
-        assert kwargs["thread_name"] == "↳ usopp: Plan digest"
+        assert kwargs["thread_name"] == "helper for usopp: Plan digest"
         prompt = fx.cog.spawn_session.await_args.args[1]
         assert "Goal: Plan the digest" in prompt and "Done when: plan file saved" in prompt
         meta = await load_meta(fx.api.settings_repo, CHILD_A)
         assert meta is not None and meta["close_on_done"] is True and meta["role"] == "helper"
-        assert meta["title"] == "↳ usopp: Plan digest"
+        assert meta["title"] == "helper for usopp: Plan digest"
         assert await child_ids(fx.api.settings_repo, PARENT) == [CHILD_A]
 
     async def test_plain_spawn_with_a_parent_keeps_todays_behaviour(self, fx: _Fixture) -> None:
@@ -408,7 +413,9 @@ class TestSpawn:
             json={"prompt": "Plan the digest", "parent_thread_id": str(PARENT), **HELPER},
         )
         assert resp.status == 201
-        assert fx.cog.spawn_session.await_args.kwargs["thread_name"].startswith("↳ usopp: ")
+        assert fx.cog.spawn_session.await_args.kwargs["thread_name"].startswith(
+            "helper for usopp: "
+        )
 
     async def test_explicit_close_on_done_makes_a_helper(self, fx: _Fixture) -> None:
         resp = await fx.client.post(

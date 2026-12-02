@@ -250,3 +250,13 @@ def simple_events(session_id: str = "sess-1") -> list[StreamEvent]:
             duration_ms=500,
         ),
     ]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_turn_updates():
+    """Per-thread delivered-hint memory is process-wide; start every test empty."""
+    from claude_discord import turn_updates
+
+    turn_updates.reset()
+    yield
+    turn_updates.reset()

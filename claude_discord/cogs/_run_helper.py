@@ -40,6 +40,7 @@ from claude_code_core.gowork_friction import FrictionEvent, append_friction
 from claude_code_core.gowork_resources import WorkerPeaks
 from claude_code_core.task_loop import MAX_PARALLEL
 
+from .. import turn_updates
 from ..capacity_recovery import (
     AttemptResult,
     AttemptTarget,
@@ -335,12 +336,11 @@ async def _build_system_context(config: RunConfig) -> str | None:
             f"{wd}/{marker}; the bot attaches it when you finish.\n"
             "When local instructions require a substantial written deliverable, "
             "save a Markdown file and list it there.\n\n"
-            "## Answer short by default — cards only when asked\n"
-            "Use plain English and explain the result in chat; the user has not "
-            "read your files. Do not create cards unless they ask for a plan, "
-            "handoff, document or full details. Requested Markdown cards use "
-            "# Title and ## sections; include all requested details. "
-            "Ask a question only when their answer is needed."
+            "## Replies\n"
+            "Explain the result in chat; the person may not open your files. "
+            "Keep it short unless they ask for detail; write a document only when "
+            "they ask for one. Their instruction files decide when to ask "
+            "questions and how to format replies."
         )
 
     # Project catalog: only the invocation hint, never the projects. The hint
@@ -366,27 +366,7 @@ async def _build_system_context(config: RunConfig) -> str | None:
                 )
             )
 
-    # Goal card: fill it in from the first message, then keep to its scope. Read
-    # from the settings store BackendSettings already wraps (the same one the
-    # API writes); without a store or control plane there is nothing to call.
-    # Discord threads only: other surfaces' thread keys are not pinnable threads.
-    store = getattr(config.backend_settings, "repo", None)
-    if (
-        config.session_origin == "discord"
-        and not config.slim_context
-        and store is not None
-        and getattr(config.runner, "api_port", None) is not None
-    ):
-        try:
-            card = await load_goal_card(store, config.surface.thread_key)
-        except Exception:
-            logger.warning(
-                "goal card unreadable for thread %d", config.surface.thread_key, exc_info=True
-            )
-        else:
-            parts.append(build_goal_hint(thread_id=config.surface.thread_key, card=card))
-        if config.notify_user_id is not None:
-            parts.extend(await _family_hints(config, store))
+    parts.extend((await _dynamic_hints(config)).values())
 
     # Post-compact guardrail: prevent auto-execution of "pending tasks" from summary.
     if config.post_compact_rerun:
@@ -394,6 +374,46 @@ async def _build_system_context(config: RunConfig) -> str | None:
         logger.info("Post-compact guardrail injected for thread %d", config.surface.thread_key)
 
     return "\n\n".join(parts) if parts else None
+
+
+async def _dynamic_hints(config: RunConfig) -> dict[str, str]:
+    """Hints that change during a thread: the goal card and the session family.
+
+    Goal card: fill it in from the first message, then keep to its scope. Read from the
+    settings store BackendSettings already wraps (the same one the API writes); without a
+    store or control plane there is nothing to call. Discord threads only: other
+    surfaces' thread keys are not pinnable threads. Keys are stable so a resumed turn can
+    tell what changed (claude_discord.turn_updates).
+    """
+    hints: dict[str, str] = {}
+    store = getattr(config.backend_settings, "repo", None)
+    if (
+        config.session_origin != "discord"
+        or config.slim_context
+        or store is None
+        or getattr(config.runner, "api_port", None) is None
+    ):
+        return hints
+    try:
+        card = await load_goal_card(store, config.surface.thread_key)
+    except Exception:
+        logger.warning(
+            "goal card unreadable for thread %d", config.surface.thread_key, exc_info=True
+        )
+    else:
+        hints["goal"] = build_goal_hint(thread_id=config.surface.thread_key, card=card)
+    if config.notify_user_id is not None:
+        for index, hint in enumerate(await _family_hints(config, store)):
+            hints[f"family{index}"] = hint
+    return hints
+
+
+def _runner_prompt(config: RunConfig) -> str:
+    """This turn's message as the backend receives it: any bot update first."""
+    note = getattr(config, "turn_note", None)
+    if isinstance(note, str) and note:
+        return f"{note}\n\n---\n\n{config.prompt}"
+    return config.prompt
 
 
 async def _family_hints(config: RunConfig, store: Any) -> list[str]:
@@ -642,6 +662,15 @@ async def run_claude_with_config(config: RunConfig) -> str | None:
         getattr(config.runner, "append_system_prompt", None),
         await _build_system_context(config),
     )
+    # The system prompt is frozen after a conversation's first turn, so hints that
+    # changed since then go in front of this turn's message instead.
+    note = turn_updates.note_for(
+        config.surface.thread_key,
+        await _dynamic_hints(config),
+        resuming=config.session_id is not None,
+    )
+    if note:
+        config = replace(config, turn_note=note)
     runner = (
         config.runner.clone(append_system_prompt=system_context)
         if system_context
@@ -759,7 +788,7 @@ async def _run_one_attempt(
             await config.status.set_thinking()
         if config.stop_view is not None:
             config.stop_view.set_queued_task(None)
-        async for event in runner.run(config.prompt, session_id=config.session_id):
+        async for event in runner.run(_runner_prompt(config), session_id=config.session_id):
             if processor.should_drain and not event.is_complete:
                 continue
             await processor.process(event)
