@@ -57,6 +57,22 @@ from ..project_lookup_worker import (
 )
 from ..relay import MODE_INTERRUPT, MODE_QUEUE, VALID_MODES, RelayGuard, build_relay_prompt
 from ..runtime_identity import BOOT_IDENTITY, UNKNOWN, RuntimeIdentity, disk_revision
+from ..session_family import (
+    FAMILY_WORKFLOW_ID,
+    MAX_RESULT_CHARS,
+    MAX_WRAP_UP_CHARS,
+    FamilyMember,
+    add_child,
+    child_title,
+    clean_text,
+    combined_summary,
+    drop_close_note,
+    list_children,
+    load_meta,
+    parent_of,
+    save_and_close_prompt,
+    save_close_note,
+)
 from ..session_lifecycle import (
     CloseAuthorization,
     CloseState,
@@ -496,6 +512,10 @@ class ApiServer:
         # correlation id); wired by BridgeComponents.apply_to_api_server.
         # Without it the fields are validated and echoed but not persisted.
         self.settings_repo: SettingsRepository | None = None
+        # Session families: one close-all at a time per main session, and how
+        # often the close-all waits check whether every helper has closed.
+        self._family_tasks: dict[int, asyncio.Task[None]] = {}
+        self.family_poll_seconds = 5.0
         # Backend/model selection, shared with the /backend and /model slash
         # commands; wired by BridgeComponents.apply_to_api_server. Without it
         # /api/threads/{id}/runtime answers 503 rather than guessing at defaults.
@@ -618,6 +638,11 @@ class ApiServer:
         self.app.router.add_post("/api/threads/{thread_id}/runtime", self.set_thread_runtime)
         self.app.router.add_post("/api/threads/{thread_id}/stop-turn", self.stop_thread_turn)
         self.app.router.add_post("/api/threads/{thread_id}/close", self.close_session)
+        # Session families: a main session's helper threads, and "close them all".
+        self.app.router.add_get("/api/threads/{thread_id}/children", self.list_thread_children)
+        self.app.router.add_post(
+            "/api/threads/{thread_id}/children/close", self.close_thread_children
+        )
         # Generic spawn metadata: which parent a thread belongs to and the
         # caller's correlation id, so a lost spawn answer can be reconciled.
         self.app.router.add_get("/api/threads/{thread_id}/metadata", self.get_thread_metadata)
@@ -3093,6 +3118,14 @@ class ApiServer:
         parent_thread_id, correlation_id, meta_err = _parse_spawn_metadata(data)
         if meta_err is not None:
             return web.json_response({"error": meta_err}, status=400)
+        # A helper of a main session closes itself when done unless told otherwise.
+        close_on_done = data.get("close_on_done", parent_thread_id is not None)
+        if not isinstance(close_on_done, bool):
+            return web.json_response({"error": "close_on_done must be true or false"}, status=400)
+        if parent_thread_id is not None:
+            thread_name = child_title(
+                thread_name or prompt[:100], await self._spoken_tag(parent_thread_id)
+            )
         if correlation_id is not None:
             # The same identity again is the same spawn: answer with the thread
             # that already exists rather than opening a duplicate.
@@ -3117,7 +3150,13 @@ class ApiServer:
             return web.json_response({"error": str(exc)}, status=500)
 
         logger.info("Spawned new Claude session in thread %s (%s)", thread.id, thread.name)
-        await self._record_thread_metadata(thread.id, parent_thread_id, correlation_id)
+        await self._record_thread_metadata(
+            thread.id,
+            parent_thread_id,
+            correlation_id,
+            close_on_done=close_on_done and parent_thread_id is not None,
+            title=str(thread.name),
+        )
         # Make the new thread addressable using the same ownership and lifecycle
         # checks as the roster; no free word means explicitly untagged.
         label = await VoiceTagger(
@@ -3135,8 +3174,26 @@ class ApiServer:
             status=201,
         )
 
+    async def _spoken_tag(self, thread_id: int) -> str | None:
+        """The thread's spoken One Piece tag (stored, else read off its title)."""
+        from ..voice_labels import label_key, title_tag
+
+        if self.settings_repo is not None:
+            with contextlib.suppress(Exception):
+                stored = await self.settings_repo.get(label_key(thread_id))
+                if stored:
+                    return stored
+        thread = self.bot.get_channel(thread_id)
+        return title_tag(getattr(thread, "name", "") or "") if thread is not None else None
+
     async def _record_thread_metadata(
-        self, thread_id: int, parent_thread_id: int | None, correlation_id: str | None
+        self,
+        thread_id: int,
+        parent_thread_id: int | None,
+        correlation_id: str | None,
+        *,
+        close_on_done: bool = False,
+        title: str | None = None,
     ) -> None:
         """Persist the spawn's parent/correlation metadata, if there is a store for it."""
         if parent_thread_id is None and correlation_id is None:
@@ -3146,14 +3203,19 @@ class ApiServer:
                 "spawn metadata for thread %s not persisted: no settings repository", thread_id
             )
             return
-        record = {
+        record: dict[str, Any] = {
             "thread_id": str(thread_id),
             "parent_thread_id": None if parent_thread_id is None else str(parent_thread_id),
             "correlation_id": correlation_id,
         }
+        if parent_thread_id is not None:
+            record["close_on_done"] = close_on_done
+            record["title"] = title
         await self.settings_repo.set(
             _THREAD_META_KEY.format(thread_id=thread_id), json.dumps(record, sort_keys=True)
         )
+        if parent_thread_id is not None:
+            await add_child(self.settings_repo, parent_thread_id, thread_id)
         if correlation_id is not None:
             await self.settings_repo.set(
                 _CORRELATION_KEY.format(correlation_id=correlation_id), str(thread_id)
@@ -4344,20 +4406,55 @@ class ApiServer:
             body = {}
         if not isinstance(body, dict):
             return web.json_response({"error": "body must be a JSON object"}, status=400)
+        thread_id = int(raw_thread)
         actor = str(body.get("actor") or "").strip()
-        if not actor:
+        wrap_up = clean_text(body.get("wrap_up"), MAX_WRAP_UP_CHARS)
+        result = clean_text(body.get("result"), MAX_RESULT_CHARS)
+        for field in ("wrap_up", "result"):
+            if body.get(field) is not None and not isinstance(body.get(field), str):
+                return web.json_response({"error": f"{field} must be text"}, status=400)
+        meta = await load_meta(self.settings_repo, thread_id)
+        if actor:
+            authorization = CloseAuthorization.from_user_instruction(actor)
+        elif body.get("done") is True:
+            # A helper finished its task: allowed only when its spawn set close_on_done.
+            if parent_of(meta) is None or (meta or {}).get("close_on_done") is not True:
+                return web.json_response(
+                    {
+                        "error": "this session was not opened with close_on_done; "
+                        "close it only when the person asks (send their actor id)"
+                    },
+                    status=403,
+                )
+            authorization = CloseAuthorization.from_workflow(FAMILY_WORKFLOW_ID, close_on_done=True)
+        else:
             return web.json_response(
                 {"error": "actor is required: name the person who asked for the close"},
                 status=400,
             )
-        outcome = await self.lifecycle.close(
-            int(raw_thread), CloseAuthorization.from_user_instruction(actor)
-        )
+        if wrap_up and self.settings_repo is not None:
+            await save_close_note(self.settings_repo, thread_id, wrap_up)
+        outcome = await self.lifecycle.close(thread_id, authorization)
+        if (
+            outcome.state in (CloseState.NO_SESSION, CloseState.ALREADY_CLOSED)
+            and wrap_up
+            and self.settings_repo is not None
+        ):
+            await drop_close_note(self.settings_repo, thread_id)
         if outcome.state is CloseState.NO_SESSION:
             return web.json_response(
                 {"state": outcome.state.value, "error": "no session is bound to that thread"},
                 status=404,
             )
+        parent_id = parent_of(meta)
+        if (
+            result
+            and parent_id is not None
+            and parent_id not in self._family_tasks
+            and outcome.state in (CloseState.CLOSED, CloseState.PENDING)
+        ):
+            # A close-all folds every result into one summary instead.
+            await self._post_result_to_parent(parent_id, thread_id, meta, result)
         return web.json_response(
             {
                 "state": outcome.state.value,
@@ -4366,6 +4463,194 @@ class ApiServer:
                 "message": close_outcome_text(outcome),
             }
         )
+
+    # ------------------------------------------------------------------
+    # Session families (/api/threads/{thread_id}/children[/close])
+    # ------------------------------------------------------------------
+
+    async def _post_result_to_parent(
+        self, parent_id: int, child_id: int, meta: dict[str, Any] | None, result: str
+    ) -> None:
+        """Post a finished helper's one-line result in its main session's thread."""
+        import discord as _discord
+
+        title = str((meta or {}).get("title") or f"thread {child_id}")
+        text = f"✅ <#{child_id}> {title} finished: {result}"[:1900]
+        try:
+            thread: Any = self.bot.get_channel(parent_id) or await self.bot.fetch_channel(parent_id)
+            await thread.send(text, allowed_mentions=_discord.AllowedMentions.none())
+        except Exception:
+            logger.warning("could not post helper %s result to parent %s", child_id, parent_id)
+
+    def _is_running(self, thread_id: int) -> bool:
+        cog: Any = self.bot.cogs.get("ClaudeChatCog")
+        runners = getattr(cog, "_active_runners", None)
+        return isinstance(runners, dict) and thread_id in runners
+
+    async def list_thread_children(self, request: web.Request) -> web.Response:
+        """GET /api/threads/{thread_id}/children — a main session's helper threads.
+
+        Open helpers by default, newest first, each with its state (running,
+        idle, closing), title, last activity and goal-card purpose. ``?all=1``
+        adds the closed ones with their wrap-ups.
+        """
+        raw = request.match_info.get("thread_id", "")
+        if not raw.isdigit():
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        if self.settings_repo is None:
+            return web.json_response({"error": "thread metadata store not configured"}, status=503)
+        include_closed = request.query.get("all", "") in ("1", "true", "yes")
+        members = await list_children(
+            self.settings_repo,
+            self.session_repo,
+            int(raw),
+            include_closed=include_closed,
+            is_running=self._is_running,
+        )
+        return web.json_response(
+            {"parent_thread_id": raw, "children": [m.public() for m in members]}
+        )
+
+    async def close_thread_children(self, request: web.Request) -> web.Response:
+        """POST /api/threads/{thread_id}/children/close — "close them all".
+
+        The authority is the person's instruction to the main session, so the
+        caller names the ``actor`` exactly like a single close. Every open helper
+        is interrupted (``mode: "queue"`` waits for its turn instead) and told to
+        save where it stands: a progress note in its project, then a close
+        carrying its own wrap-up. The wait runs in the background: when every
+        helper has closed — or ``wait_minutes`` (default 10, at most 60) has
+        passed, after which idle stragglers are closed on the same authority and
+        ones still mid-turn are left to close themselves — the main session
+        receives one combined summary to plan the rest.
+        """
+        raw = request.match_info.get("thread_id", "")
+        if not raw.isdigit():
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        if self.lifecycle is None or self.settings_repo is None or self.session_repo is None:
+            return web.json_response({"error": "session families are not configured"}, status=503)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        actor = str(body.get("actor") or "").strip()
+        if not actor:
+            return web.json_response(
+                {"error": "actor is required: name the person who asked to close the helpers"},
+                status=400,
+            )
+        # "Close them all" means stop where you are: interrupt by default so each
+        # helper saves now rather than after a long turn; "queue" waits instead.
+        mode = str(body.get("mode") or MODE_INTERRUPT).lower()
+        if mode not in VALID_MODES:
+            return web.json_response(
+                {"error": f"mode must be one of {', '.join(VALID_MODES)}"}, status=400
+            )
+        wait = body.get("wait_minutes", 10)
+        if isinstance(wait, bool) or not isinstance(wait, int | float) or not 0 < wait <= 60:
+            return web.json_response(
+                {"error": "wait_minutes must be a number above 0 and at most 60"}, status=400
+            )
+        from ..cogs.claude_chat import ClaudeChatCog
+
+        cog: ClaudeChatCog | None = self.bot.cogs.get("ClaudeChatCog")  # type: ignore[assignment]
+        if cog is None:
+            return web.json_response({"error": "ClaudeChatCog is not loaded"}, status=503)
+        parent_id = int(raw)
+        if parent_id in self._family_tasks:
+            return web.json_response(
+                {"error": "a close-all for this session is already running"}, status=409
+            )
+        members = [
+            m
+            for m in await list_children(
+                self.settings_repo, self.session_repo, parent_id, is_running=self._is_running
+            )
+            if m.state != "no_session"
+        ]
+        if not members:
+            return web.json_response({"status": "none", "children": []})
+
+        import discord as _discord
+
+        for member in members:
+            try:
+                thread = self.bot.get_channel(member.thread_id) or await self.bot.fetch_channel(
+                    member.thread_id
+                )
+            except Exception:
+                logger.warning("helper thread %s unreachable for close-all", member.thread_id)
+                continue
+            if not isinstance(thread, _discord.Thread):
+                continue
+            prompt = save_and_close_prompt(
+                parent_id=parent_id, child_id=member.thread_id, actor_id=actor
+            )
+            asyncio.create_task(
+                cog.deliver_relayed_message(thread, prompt, interrupt=mode == MODE_INTERRUPT)
+            )
+        task = asyncio.create_task(
+            self._finish_close_all(cog, parent_id, members, actor, float(wait) * 60)
+        )
+        self._family_tasks[parent_id] = task
+        task.add_done_callback(lambda _t: self._family_tasks.pop(parent_id, None))
+        logger.info("close-all: %d helper(s) of thread %s", len(members), parent_id)
+        return web.json_response(
+            {
+                "status": "closing",
+                "children": [str(m.thread_id) for m in members],
+                "wait_minutes": wait,
+                "message": "Each helper is saving and closing; the combined summary "
+                "will arrive in this thread.",
+            },
+            status=202,
+        )
+
+    async def _finish_close_all(
+        self,
+        cog: Any,
+        parent_id: int,
+        members: list[FamilyMember],
+        actor: str,
+        wait_seconds: float,
+    ) -> None:
+        """Wait for every helper to close, close stragglers, summarise to the parent."""
+        assert self.session_repo is not None and self.lifecycle is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        pending = {m.thread_id for m in members}
+        while pending and loop.time() < deadline:
+            await asyncio.sleep(self.family_poll_seconds)
+            for child_id in list(pending):
+                record = await self.session_repo.get(child_id)
+                if record is None or record.is_closed:
+                    pending.discard(child_id)
+        unfinished: list[FamilyMember] = []
+        for child_id in pending:
+            member = next(m for m in members if m.thread_id == child_id)
+            if self._is_running(child_id):
+                # Its save-and-close turn is still queued or running and closes it;
+                # closing it underneath would archive the thread that turn posts to.
+                unfinished.append(member)
+                continue
+            outcome = await self.lifecycle.close(
+                child_id, CloseAuthorization.from_user_instruction(actor)
+            )
+            if outcome.is_pending:
+                unfinished.append(member)
+        closed: list[tuple[FamilyMember, str | None]] = []
+        for member in members:
+            record = await self.session_repo.get(member.thread_id)
+            if record is not None and record.is_closed:
+                closed.append((member, record.wrap_up))
+        text = combined_summary(closed=closed, unfinished=unfinished)
+        try:
+            parent = self.bot.get_channel(parent_id) or await self.bot.fetch_channel(parent_id)
+            await cog.deliver_relayed_message(parent, text, interrupt=False)
+        except Exception:
+            logger.warning("close-all summary could not reach thread %s", parent_id, exc_info=True)
 
     # ------------------------------------------------------------------
     # Startup resume endpoint (/api/mark-resume)

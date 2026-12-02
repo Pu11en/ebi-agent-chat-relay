@@ -183,8 +183,19 @@ class DiscordThreadSurface:
         return True
 
 
-def build_lifecycle_service(bot: Any, chat: Any, repo: Any) -> SessionLifecycleService:
-    """The one lifecycle service every Discord entry point shares."""
+def build_lifecycle_service(
+    bot: Any, chat: Any, repo: Any, settings: Any | None = None
+) -> SessionLifecycleService:
+    """The one lifecycle service every Discord entry point shares.
+
+    With a settings store, a session that closes itself (or is asked to by its
+    main session) keeps the wrap-up it wrote instead of the stored-fields one.
+    """
+    from .session_family import StoredWrapUpWriter
+
     return SessionLifecycleService(
-        repo, surface=DiscordThreadSurface(bot, repo), turns=ChatTurnActivity(chat)
+        repo,
+        surface=DiscordThreadSurface(bot, repo),
+        turns=ChatTurnActivity(chat),
+        wrap_up_writer=StoredWrapUpWriter(settings) if settings is not None else None,
     )

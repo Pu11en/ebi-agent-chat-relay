@@ -8,7 +8,8 @@ one-paragraph hint that names the endpoint, pre-filled with this thread as the
 parent, the person to add to the new thread, and this session's folder.
 
 Like the close hint, it states the one condition that matters: the person has
-to have asked. New sessions are independent — no automatic report-back.
+to have asked. A new session is a helper of this one (session families): it is
+titled ``↳ <tag>:`` and closes itself with a one-line result when done.
 """
 
 from __future__ import annotations
@@ -28,9 +29,10 @@ curl -s -X POST "$CCDB_API_URL/api/spawn" \\
 ```
 Default to this project's folder (use a catalog `path` for another project). Add \
 `"backend": "codex"` only if they name another agent. With no task, send \
-`"empty": true, "auto_start": false`, a thread_name and no prompt. Keep sessions \
-independent, with no automatic report-back, and reply with the new thread_id. \
-Only when they ask."""
+`"empty": true, "auto_start": false`, a thread_name and no prompt. The new thread \
+is your helper: it is titled ↳ under this one, closes itself when its job is \
+finished and verified, and posts a one-line result here. For a separate long-lived \
+session add `"close_on_done": false`. Reply with the new thread_id. Only when they ask."""
 
 
 def build_spawn_hint(*, thread_id: int, actor_id: int | str, working_dir: str) -> str:

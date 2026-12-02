@@ -45,7 +45,8 @@ logger = logging.getLogger(__name__)
 __all__ = ["HELPER_TITLE_PREFIXES", "IDLE_RELEASE_HOURS", "MAX_RETITLES_PER_CALL", "VoiceTagger"]
 
 #: Title prefixes of the threads workflows open for themselves: Go Work's ⚡
-#: workers and 🔁 build threads, project-lookup workers and handoff job threads.
+#: workers and 🔁 build threads, project-lookup workers, handoff job threads and
+#: the ↳ helper sessions a main session opens for itself.
 #:
 #: Read from the title because no stored row marker says "helper" — the one
 #: stored marker, ``voice_addressable:<id>=false``, is stricter and keeps a
@@ -57,6 +58,8 @@ HELPER_TITLE_PREFIXES: tuple[str, ...] = (
     "🔁",
     "🔎 Project lookup",
     HANDOFF_THREAD_PREFIX,
+    # Helper sessions a main session opened (session families): "↳ usopp: …".
+    "↳",
 )
 
 #: How many threads one bulk pass may look up and retitle.
