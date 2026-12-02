@@ -17,8 +17,10 @@ a model; the helpers themselves write their save points as ordinary agent work.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -43,6 +45,30 @@ MAX_CHILDREN_IN_HINT = 8
 MAX_WRAP_UP_CHARS = 1500
 MAX_RESULT_CHARS = 300
 MAX_SHORT_TITLE = 60
+MAX_BRIEF_CHARS = 300
+
+#: The spawn ``role`` that makes a thread a helper. Opt-in: a plain spawn with a
+#: parent (e.g. "start another session", Lockin workers) stays an ordinary session.
+HELPER_ROLE = "helper"
+
+#: At most this many open helpers per main session (a proven fan-out bound:
+#: more parallel agents mostly add coordination cost, not throughput).
+MAX_OPEN_HELPERS = 5
+
+#: Closed helpers stay in the main session's hint this long, newest first.
+RECENT_HOURS = 24
+MAX_RECENT_IN_HINT = 3
+
+#: A person's id as it may appear in a prompt or heredoc: digits only.
+ACTOR_RE = re.compile(r"^[0-9]{1,25}$")
+
+# What counts as proof in a helper's "done" result: a link, a `command`, a
+# commit sha, a PR number, or a test count.
+_PROOF_RE = re.compile(
+    r"https?://\S+|`[^`]+`|\b(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b"
+    r"|\bPR\s*#\d+|\b\d+\s+(passed|tests? pass)",
+    re.IGNORECASE,
+)
 
 # One lock per process for the read-modify-write of a parent's child list.
 _children_lock = asyncio.Lock()
@@ -84,6 +110,25 @@ async def load_meta(store: _Store | None, thread_id: int) -> dict[str, Any] | No
 def parent_of(meta: dict[str, Any] | None) -> int | None:
     raw = (meta or {}).get("parent_thread_id")
     return int(raw) if isinstance(raw, str) and raw.isdigit() else None
+
+
+def is_helper(meta: dict[str, Any] | None) -> bool:
+    """Was this thread spawned as a helper of a main session?"""
+    return parent_of(meta) is not None and (meta or {}).get("role") == HELPER_ROLE
+
+
+def cites_proof(result: str | None) -> bool:
+    """Does a helper's one-line result show proof (command + output, or a link)?"""
+    return bool(result and _PROOF_RE.search(result))
+
+
+async def save_result(store: _Store, thread_id: int, result: str) -> None:
+    """Keep a helper's one-line result on its spawn record for the main session."""
+    meta = await load_meta(store, thread_id)
+    if meta is None:
+        return
+    meta["result"] = result[:MAX_RESULT_CHARS]
+    await store.set(META_KEY.format(thread_id=int(thread_id)), json.dumps(meta, sort_keys=True))
 
 
 async def add_child(store: _Store, parent_id: int, child_id: int) -> None:
@@ -160,6 +205,8 @@ class FamilyMember:
     purpose: str | None
     summary: str | None
     wrap_up: str | None
+    result: str | None = None
+    closed_at: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -170,6 +217,8 @@ class FamilyMember:
             "purpose": self.purpose,
             "summary": self.summary,
             "wrap_up": self.wrap_up,
+            "result": self.result,
+            "closed_at": self.closed_at,
         }
 
 
@@ -209,19 +258,49 @@ async def list_children(
                 title=str(meta.get("title") or f"thread {child_id}"),
                 state=state,
                 last_activity=getattr(record, "last_used_at", None),
-                purpose=card.purpose if card is not None else None,
+                purpose=card.purpose if card is not None else meta.get("goal"),
                 summary=getattr(record, "summary", None),
                 wrap_up=getattr(record, "wrap_up", None) if state == "closed" else None,
+                result=meta.get("result"),
+                closed_at=getattr(record, "closed_at", None) if state == "closed" else None,
             )
         )
     return members
+
+
+async def has_open_children(store: _Store | None, session_repo: Any, parent_id: int) -> bool:
+    """Does ``parent_id`` still own an open helper? (Then it is not idle.)"""
+    if store is None or session_repo is None:
+        return False
+    for child_id in await child_ids(store, parent_id):
+        record = await session_repo.get(child_id)
+        if record is not None and not record.is_closed:
+            return True
+    return False
+
+
+def recently_closed(members: list[FamilyMember], *, now: dt.datetime | None = None) -> list:
+    """Closed helpers from the last RECENT_HOURS, most recently closed first."""
+    cutoff = (now or dt.datetime.now()) - dt.timedelta(hours=RECENT_HOURS)
+    recent: list[tuple[dt.datetime, FamilyMember]] = []
+    for member in members:
+        if member.state != "closed" or not member.closed_at:
+            continue
+        try:
+            closed = dt.datetime.fromisoformat(member.closed_at)
+        except ValueError:
+            continue
+        if closed.tzinfo is None and closed >= cutoff:
+            recent.append((closed, member))
+    recent.sort(key=lambda item: item[0], reverse=True)
+    return [member for _closed, member in recent[:MAX_RECENT_IN_HINT]]
 
 
 # -- per-turn hints ----------------------------------------------------------
 
 _PARENT = """\
 ## Your helper sessions
-This is a main session. Its open helpers (they show as ↳ threads under it):
+This is a main session. Open helpers (they show as ↳ threads under it):
 {rows}
 Look at them: `curl -s "$CCDB_API_URL/api/threads/{thread_id}/children" \
 -H "Authorization: Bearer $CCDB_API_SECRET"`.
@@ -235,24 +314,30 @@ curl -s -X POST "$CCDB_API_URL/api/threads/{thread_id}/children/close" \\
 Each helper saves a progress note, closes, and you then get one combined summary \
 here; use it to plan the rest with the person. Only when they ask."""
 
+_FINISHED = """\
+Recently finished helpers (their one-line results; tell the person when it matters):
+{rows}"""
+
 _CHILD = """\
 ## You are a helper session
 You are a helper of the main session <#{parent_id}>{parent_title}. Do only the \
-task you were given. {close_rule}"""
+task you were given; do not open helpers of your own.{brief} {close_rule}"""
 
 _CLOSE_ON_DONE = """\
-When it is finished and verified (tests or command output prove it), save a \
-progress note in the project, then close yourself as your last action:
+When it is finished and verified, save a progress note in the project, then \
+close yourself as your last action. The result must cite its proof: the command \
+and its output (e.g. `make test` → 42 passed), a commit, a PR or a link:
 ```bash
 curl -s -X POST "$CCDB_API_URL/api/threads/{thread_id}/close" \\
   -H "Authorization: Bearer $CCDB_API_SECRET" -H "Content-Type: application/json" \\
   --data @- <<'JSON'
-{{"done": true, "result": "<one line for the main session>", \
+{{"done": true, "result": "<one line for the main session, with the proof>", \
 "wrap_up": "<3-5 plain lines: what is done, the proof, what is left, where the note is>"}}
 JSON
 ```
-That posts your result line in the main thread. Not finished or not verified: \
-do not close; say what is blocking."""
+That posts your result line in the main thread. A result without proof does not \
+close; it is reported to the main session instead. Not finished: do not close; \
+say what is blocking."""
 
 _NO_CLOSE_ON_DONE = 'Close only when the person asks (see "Closing this session").'
 
@@ -260,10 +345,23 @@ _NO_CLOSE_ON_DONE = 'Close only when the person asks (see "Closing this session"
 def build_parent_hint(
     *, thread_id: int, actor_id: int | str, children: list[FamilyMember]
 ) -> str | None:
-    """The main session's hint, or ``None`` when it has no open helper."""
+    """The main session's hint, or ``None`` with no open or recently closed helper."""
     open_ = [c for c in children if c.state != "closed"]
-    if not open_:
-        return None
+    finished = recently_closed(children)
+    parts: list[str] = []
+    if open_:
+        parts.append(_open_hint(thread_id=thread_id, actor_id=actor_id, open_=open_))
+    if finished:
+        rows = []
+        for child in finished:
+            line = child.result or " ".join((child.wrap_up or "no result").split())[:200]
+            rows.append(f"- <#{child.thread_id}> {child.title}: {line}")
+        text = _FINISHED.format(rows="\n".join(rows))
+        parts.append(text if open_ else "## Your helper sessions\n" + text)
+    return "\n".join(parts) if parts else None
+
+
+def _open_hint(*, thread_id: int, actor_id: int | str, open_: list[FamilyMember]) -> str:
     rows = []
     for child in open_[:MAX_CHILDREN_IN_HINT]:
         purpose = f" — {child.purpose}" if child.purpose else ""
@@ -277,12 +375,25 @@ def build_parent_hint(
 
 
 def build_child_hint(
-    *, thread_id: int, parent_id: int, parent_title: str | None, close_on_done: bool
+    *,
+    thread_id: int,
+    parent_id: int,
+    parent_title: str | None,
+    close_on_done: bool,
+    goal: str | None = None,
+    done_when: str | None = None,
 ) -> str:
-    """The helper's hint: whose helper it is and how it closes itself when done."""
+    """The helper's hint: whose helper it is, its brief, and how it closes when done."""
     rule = _CLOSE_ON_DONE.format(thread_id=int(thread_id)) if close_on_done else _NO_CLOSE_ON_DONE
     title = f" ({parent_title})" if parent_title else ""
-    return _CHILD.format(parent_id=int(parent_id), parent_title=title, close_rule=rule)
+    brief = ""
+    if goal:
+        brief += f"\nGoal: {goal}"
+    if done_when:
+        brief += f"\nDone when: {done_when}"
+    if brief:
+        brief += "\n"
+    return _CHILD.format(parent_id=int(parent_id), parent_title=title, brief=brief, close_rule=rule)
 
 
 def save_and_close_prompt(*, parent_id: int, child_id: int, actor_id: str) -> str:

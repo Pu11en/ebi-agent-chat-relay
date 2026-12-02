@@ -367,6 +367,14 @@ class VoiceTagger:
             logger.debug("Could not resolve thread %s: %s", thread_id, exc)
             return None
 
+    async def _owns_open_helpers(self, thread_id: int) -> bool:
+        from .session_family import has_open_children
+
+        try:
+            return await has_open_children(self.settings_repo, self.session_repo, thread_id)
+        except Exception:
+            return True  # unknown is never a reason to take a word
+
     async def _idle_holders(self, existing: dict[int, str], skip: set[int], need: int) -> list[int]:
         """Up to *need* holders idle for IDLE_RELEASE_HOURS, longest-idle first."""
         if self.session_repo is None or need <= 0:
@@ -382,6 +390,9 @@ class VoiceTagger:
             except Exception:
                 continue  # unknown idleness is never a reason to take a word
             if used is not None and used.tzinfo is None and used <= cutoff:
+                # A main session with open helpers is still in use, however quiet.
+                if await self._owns_open_helpers(thread_id):
+                    continue
                 idle.append((used, thread_id))
         return [thread_id for _used, thread_id in sorted(idle)[:need]]
 

@@ -25,3 +25,19 @@ worktree /home/drewp/.local/state/ccdb/session-wt/session-families-20261201.
 - 1 Dec ~19:30: make verify green (ruff, pyright 0, 6509 passed). Security audit: no subprocess/env change; ids, mode, wait, text types+lengths validated; result post has mentions off; summary is labelled helper notes. Close-all interrupts by default; helpers still mid-turn at the deadline are left to close themselves (no archive race). PR opened, not merged, no restart.
 - Not merged, no restart. ~/AGENTS.md still says "no automatic report-back" for new
   sessions; update that line after merge (helpers now post one result line).
+
+## Review fixes (follow-up PR, branch fix/session-families-review)
+- 1 Dec ~19:05: PR #52 was merged + bot restarted (7:03 pm) before the main session's
+  review arrived; fixes go in a follow-up PR from origin/main.
+- Helpers are opt-in ("role": "helper" or close_on_done: true) and need goal + done_when
+  (one line each, appended to the prompt, stored in meta); plain parent spawns (Lockin
+  workers, "start another session" without role) unchanged and not indexed.
+- Max 5 open helpers per main session (409); a helper's helper attaches to the main session.
+- done close needs proof in result (link, `command`, commit sha with a digit, PR #n,
+  "N passed"); otherwise 422, stays open, notice posted to the main thread.
+- Results saved on the helper's meta; main hint shows up to 3 helpers closed in the last 24 h.
+- Close-all: slot claimed before any await (_family_closing), task ref kept, failures logged
+  and posted, actor digits only (<=25); summary to a closed main session is a plain post.
+- Close requests read the close-all state before awaiting (race found by tests).
+- voice_tags: a main session with open helpers is never "idle" (keeps its tag).
+- make verify green; see PR for counts. Not merged; main session merges + restarts.

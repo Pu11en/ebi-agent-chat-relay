@@ -174,6 +174,9 @@ async def _meta(store: SettingsRepository, child: int, *, close_on_done: bool = 
                 "correlation_id": None,
                 "close_on_done": close_on_done,
                 "title": "↳ usopp: fix login",
+                "role": "helper",
+                "goal": "Fix the login page",
+                "done_when": "login test passes",
             }
         ),
     )
@@ -196,6 +199,67 @@ class TestInjection:
         )
         assert context is not None and "You are a helper session" in context
         assert '"done": true' in context
+        assert "Goal: Fix the login page" in context and "Done when: login test passes" in context
+
+    async def test_plain_child_of_a_parent_gets_no_helper_hint(
+        self, store: SettingsRepository, db_path
+    ) -> None:
+        import json
+
+        surface = MemorySurface()
+        await store.set(
+            f"thread_meta:{surface.thread_key}",
+            json.dumps({"thread_id": "1", "parent_thread_id": str(PARENT)}),
+        )
+        context = await _build_system_context(
+            RunConfig(
+                surface=surface,
+                runner=_runner(),
+                prompt="x",
+                repo=SessionRepository(db_path),
+                backend_settings=_settings(store),
+                notify_user_id=int(ACTOR),
+            )
+        )
+        assert context is not None and "You are a helper session" not in context
+
+    async def test_parent_turn_shows_recent_helper_results(
+        self, store: SettingsRepository, db_path
+    ) -> None:
+        import json
+
+        repo = SessionRepository(db_path)
+        surface = MemorySurface()
+        await store.set(
+            f"thread_meta:{CHILD_A}",
+            json.dumps(
+                {
+                    "parent_thread_id": str(surface.thread_key),
+                    "role": "helper",
+                    "title": "↳ x: build",
+                    "result": "built, `make test` 12 passed",
+                }
+            ),
+        )
+        await add_child(store, surface.thread_key, CHILD_A)
+        await repo.save(thread_id=CHILD_A, session_id="s-a")
+        lifecycle = SessionLifecycleService(repo)
+        from claude_discord.session_lifecycle import CloseAuthorization
+
+        await lifecycle.close(CHILD_A, CloseAuthorization.from_user_instruction(ACTOR))
+        context = await _build_system_context(
+            RunConfig(
+                surface=surface,
+                runner=_runner(),
+                prompt="x",
+                repo=repo,
+                backend_settings=_settings(store),
+                notify_user_id=int(ACTOR),
+            )
+        )
+        assert context is not None and "Recently finished helpers" in context
+        assert "`make test` 12 passed" in context
+        assert "/children/close" not in context, "nothing open to close"
 
     async def test_parent_turn_lists_open_children(
         self, store: SettingsRepository, db_path
@@ -292,10 +356,15 @@ async def fx(db_path: str):
     api.settings_repo = settings
     api.lifecycle = SessionLifecycleService(sessions, wrap_up_writer=StoredWrapUpWriter(settings))
     api.family_poll_seconds = 0.01
+    _thread(PARENT)
+    await sessions.save(thread_id=PARENT, session_id="s-parent")  # the main session
     client = TestClient(TestServer(api.app))
     await client.start_server()
     yield _Fixture(client, api, cog, threads)
     await client.close()
+
+
+HELPER = {"role": "helper", "goal": "Plan the digest", "done_when": "plan file saved"}
 
 
 class TestSpawn:
@@ -307,30 +376,114 @@ class TestSpawn:
                 "prompt": "Plan the digest",
                 "thread_name": "Plan digest",
                 "parent_thread_id": str(PARENT),
+                **HELPER,
             },
         )
         assert resp.status == 201
-        assert fx.cog.spawn_session.await_args.kwargs["thread_name"] == "↳ usopp: Plan digest"
+        kwargs = fx.cog.spawn_session.await_args.kwargs
+        assert kwargs["thread_name"] == "↳ usopp: Plan digest"
+        prompt = fx.cog.spawn_session.await_args.args[1]
+        assert "Goal: Plan the digest" in prompt and "Done when: plan file saved" in prompt
         meta = await load_meta(fx.api.settings_repo, CHILD_A)
-        assert meta is not None and meta["close_on_done"] is True
+        assert meta is not None and meta["close_on_done"] is True and meta["role"] == "helper"
         assert meta["title"] == "↳ usopp: Plan digest"
         assert await child_ids(fx.api.settings_repo, PARENT) == [CHILD_A]
 
+    async def test_plain_spawn_with_a_parent_keeps_todays_behaviour(self, fx: _Fixture) -> None:
+        """Lockin workers and plain "start another session" are not helpers."""
+        resp = await fx.client.post(
+            "/api/spawn",
+            json={"prompt": "Plan", "thread_name": "Worker 1", "parent_thread_id": str(PARENT)},
+        )
+        assert resp.status == 201
+        assert fx.cog.spawn_session.await_args.kwargs["thread_name"] == "Worker 1"
+        assert fx.cog.spawn_session.await_args.args[1] == "Plan"
+        meta = await load_meta(fx.api.settings_repo, CHILD_A)
+        assert meta is not None and "role" not in meta and "close_on_done" not in meta
+        assert await child_ids(fx.api.settings_repo, PARENT) == []
+
     async def test_parent_tag_falls_back_to_the_parent_title(self, fx: _Fixture) -> None:
         resp = await fx.client.post(
-            "/api/spawn", json={"prompt": "Plan the digest", "parent_thread_id": str(PARENT)}
+            "/api/spawn",
+            json={"prompt": "Plan the digest", "parent_thread_id": str(PARENT), **HELPER},
         )
         assert resp.status == 201
         assert fx.cog.spawn_session.await_args.kwargs["thread_name"].startswith("↳ usopp: ")
 
+    async def test_explicit_close_on_done_makes_a_helper(self, fx: _Fixture) -> None:
+        resp = await fx.client.post(
+            "/api/spawn",
+            json={
+                "prompt": "x",
+                "parent_thread_id": str(PARENT),
+                "close_on_done": True,
+                "goal": "g",
+                "done_when": "d",
+            },
+        )
+        assert resp.status == 201
+        meta = await load_meta(fx.api.settings_repo, CHILD_A)
+        assert meta is not None and meta["role"] == "helper"
+
     async def test_close_on_done_can_be_turned_off(self, fx: _Fixture) -> None:
         resp = await fx.client.post(
             "/api/spawn",
-            json={"prompt": "Long job", "parent_thread_id": str(PARENT), "close_on_done": False},
+            json={
+                "prompt": "Long job",
+                "parent_thread_id": str(PARENT),
+                "close_on_done": False,
+                **HELPER,
+            },
         )
         assert resp.status == 201
         meta = await load_meta(fx.api.settings_repo, CHILD_A)
         assert meta is not None and meta["close_on_done"] is False
+
+    @pytest.mark.parametrize("missing", ["goal", "done_when"])
+    async def test_helper_without_brief_is_refused(self, fx: _Fixture, missing: str) -> None:
+        body = {"prompt": "x", "parent_thread_id": str(PARENT), **HELPER}
+        del body[missing]
+        resp = await fx.client.post("/api/spawn", json=body)
+        assert resp.status == 400
+        fx.cog.spawn_session.assert_not_awaited()
+
+    async def test_brief_is_kept_to_one_line(self, fx: _Fixture) -> None:
+        body = {**HELPER, "goal": "fix\n## Injected heading\nlogin"}
+        resp = await fx.client.post(
+            "/api/spawn", json={"prompt": "x", "parent_thread_id": str(PARENT), **body}
+        )
+        assert resp.status == 201
+        meta = await load_meta(fx.api.settings_repo, CHILD_A)
+        assert meta is not None and meta["goal"] == "fix ## Injected heading login"
+
+    async def test_helper_needs_a_parent_and_a_known_role(self, fx: _Fixture) -> None:
+        assert (await fx.client.post("/api/spawn", json={"prompt": "x", **HELPER})).status == 400
+        resp = await fx.client.post(
+            "/api/spawn",
+            json={"prompt": "x", "parent_thread_id": str(PARENT), "role": "boss"},
+        )
+        assert resp.status == 400
+
+    async def test_at_most_five_open_helpers(self, fx: _Fixture) -> None:
+        for i in range(5):
+            await _child(fx, CHILD_B + 10 + i)
+        resp = await fx.client.post(
+            "/api/spawn", json={"prompt": "x", "parent_thread_id": str(PARENT), **HELPER}
+        )
+        assert resp.status == 409
+        assert "5" in (await resp.json())["error"]
+        fx.cog.spawn_session.assert_not_awaited()
+
+    async def test_a_helpers_helper_belongs_to_the_main_session(self, fx: _Fixture) -> None:
+        await _child(fx, CHILD_B)  # CHILD_B is a helper of PARENT
+        resp = await fx.client.post(
+            "/api/spawn", json={"prompt": "x", "parent_thread_id": str(CHILD_B), **HELPER}
+        )
+        assert resp.status == 201
+        meta = await load_meta(fx.api.settings_repo, CHILD_A)
+        assert meta is not None and meta["parent_thread_id"] == str(PARENT)
+        assert CHILD_A in await child_ids(fx.api.settings_repo, PARENT)
+        assert await child_ids(fx.api.settings_repo, CHILD_B) == []
 
     async def test_bad_close_on_done_is_400(self, fx: _Fixture) -> None:
         resp = await fx.client.post(
@@ -388,7 +541,7 @@ class TestSelfClose:
             f"/api/threads/{CHILD_A}/close",
             json={
                 "done": True,
-                "result": "Digest plan saved",
+                "result": "Digest plan saved: `make test` 12 passed",
                 "wrap_up": "Plan in docs/. Tests pass.",
             },
         )
@@ -399,6 +552,39 @@ class TestSelfClose:
         assert record.wrap_up == "Plan in docs/. Tests pass."
         posted = fx.threads[PARENT].send.await_args.args[0]
         assert "Digest plan saved" in posted and str(CHILD_A) in posted
+        meta = await load_meta(fx.api.settings_repo, CHILD_A)
+        assert meta is not None and meta["result"].startswith("Digest plan saved")
+
+    @pytest.mark.parametrize("result", [None, "all done", "looks good to me"])
+    async def test_done_without_proof_stays_open_and_tells_the_main_session(
+        self, fx: _Fixture, result: str | None
+    ) -> None:
+        await _child(fx, CHILD_A)
+        body: dict = {"done": True}
+        if result is not None:
+            body["result"] = result
+        resp = await fx.client.post(f"/api/threads/{CHILD_A}/close", json=body)
+        assert resp.status == 422
+        record = await fx.api.session_repo.get(CHILD_A)
+        assert record is not None and record.is_open
+        posted = fx.threads[PARENT].send.await_args.args[0]
+        assert "no proof" in posted and str(CHILD_A) in posted
+
+    @pytest.mark.parametrize(
+        "result",
+        [
+            "deployed https://example.com/page",
+            "fixed in 4e22cb7",
+            "opened PR #53",
+            "`pytest` → 40 passed",
+        ],
+    )
+    async def test_proof_forms_are_accepted(self, fx: _Fixture, result: str) -> None:
+        await _child(fx, CHILD_A)
+        resp = await fx.client.post(
+            f"/api/threads/{CHILD_A}/close", json={"done": True, "result": result}
+        )
+        assert resp.status == 200
 
     async def test_done_without_close_on_done_is_refused(self, fx: _Fixture) -> None:
         await fx.api.session_repo.save(thread_id=CHILD_A, session_id="s")
@@ -447,6 +633,8 @@ class TestCloseAll:
         await _child(fx, CHILD_A)
         await _child(fx, CHILD_B)
 
+        obeyed: list[int] = []
+
         async def child_obeys(thread, prompt, *, interrupt):
             # The child does what the prompt says: save, then close with a wrap-up.
             if thread.id == PARENT:
@@ -456,6 +644,7 @@ class TestCloseAll:
                 f"/api/threads/{thread.id}/close",
                 json={"actor": ACTOR, "wrap_up": f"saved {thread.id}", "result": "x"},
             )
+            obeyed.append(thread.id)
 
         fx.cog.deliver_relayed_message.side_effect = child_obeys
         resp = await fx.client.post(f"/api/threads/{PARENT}/children/close", json={"actor": ACTOR})
@@ -478,6 +667,7 @@ class TestCloseAll:
         for child in (CHILD_A, CHILD_B):
             record = await fx.api.session_repo.get(child)
             assert record is not None and record.is_closed
+        await _wait_for(lambda: len(obeyed) == 2)
         # The per-child result lines are folded into the one summary.
         fx.threads[PARENT].send.assert_not_awaited()
 
@@ -530,10 +720,56 @@ class TestCloseAll:
         for task in list(fx.api._family_tasks.values()):
             task.cancel()
 
-    async def test_requires_actor(self, fx: _Fixture) -> None:
+    async def test_requires_a_numeric_actor(self, fx: _Fixture) -> None:
         await _child(fx, CHILD_A)
         resp = await fx.client.post(f"/api/threads/{PARENT}/children/close", json={})
         assert resp.status == 400
+        for bad in ["drew", '1"; rm -rf /', "1" * 30]:
+            resp = await fx.client.post(
+                f"/api/threads/{PARENT}/children/close", json={"actor": bad}
+            )
+            assert resp.status == 400
+        fx.cog.deliver_relayed_message.assert_not_awaited()
+
+    async def test_closed_main_session_gets_a_plain_post_not_a_turn(self, fx: _Fixture) -> None:
+        await _child(fx, CHILD_A)
+        await fx.api.session_repo.save(thread_id=PARENT, session_id="s-parent")
+        from claude_discord.session_lifecycle import CloseAuthorization
+
+        await fx.api.lifecycle.close(PARENT, CloseAuthorization.from_user_instruction(ACTOR))
+        resp = await fx.client.post(
+            f"/api/threads/{PARENT}/children/close",
+            json={"actor": ACTOR, "wait_minutes": 0.001},
+        )
+        assert resp.status == 202
+        await _wait_for(lambda: fx.threads[PARENT].send.await_count >= 1)
+        assert "all helper sessions closed" in fx.threads[PARENT].send.await_args.args[0]
+        assert all(c.args[0].id != PARENT for c in fx.cog.deliver_relayed_message.await_args_list)
+        record = await fx.api.session_repo.get(PARENT)
+        assert record is not None and record.is_closed, "never reopened"
+
+    async def test_concurrent_close_alls_start_once(self, fx: _Fixture) -> None:
+        await _child(fx, CHILD_A)
+        url = f"/api/threads/{PARENT}/children/close"
+        body = {"actor": ACTOR, "wait_minutes": 1}
+        first, second = await asyncio.gather(
+            fx.client.post(url, json=body), fx.client.post(url, json=body)
+        )
+        assert sorted([first.status, second.status]) == [202, 409]
+        for task in list(fx.api._family_tasks.values()):
+            task.cancel()
+
+    async def test_a_failed_close_all_is_reported_and_frees_the_slot(self, fx: _Fixture) -> None:
+        await _child(fx, CHILD_A)
+        fx.api.lifecycle.close = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        resp = await fx.client.post(
+            f"/api/threads/{PARENT}/children/close",
+            json={"actor": ACTOR, "wait_minutes": 0.001},
+        )
+        assert resp.status == 202
+        await _wait_for(lambda: fx.threads[PARENT].send.await_count >= 1)
+        assert "stopped early" in fx.threads[PARENT].send.await_args.args[0]
+        await _wait_for(lambda: PARENT not in fx.api._family_closing)
 
     async def test_no_open_children(self, fx: _Fixture) -> None:
         resp = await fx.client.post(f"/api/threads/{PARENT}/children/close", json={"actor": ACTOR})
