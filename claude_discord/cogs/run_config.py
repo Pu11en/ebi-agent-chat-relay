@@ -71,6 +71,9 @@ class RunConfig:
     surface: ConversationSurface = None  # type: ignore[assignment]
     thread: discord.Thread | discord.TextChannel = None  # type: ignore[assignment]
     session_id: str | None = None
+    #: Changed per-turn hints sent before the user's message on a resumed turn
+    #: (see claude_discord.turn_updates); never stored as the user's words.
+    turn_note: str | None = None
     repo: SessionRepository | None = None
     status: StatusManager | None = None
     registry: SessionRegistry | None = None
