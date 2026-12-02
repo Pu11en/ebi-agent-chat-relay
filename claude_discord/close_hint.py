@@ -22,12 +22,13 @@ as your last action — do not tell them to run a command:
 ```bash
 curl -s -X POST "$CCDB_API_URL/api/threads/{thread_id}/close" \\
   -H "Authorization: Bearer $CCDB_API_SECRET" -H "Content-Type: application/json" \\
-  -d '{{"actor": "{actor_id}"}}'
+  --data @- <<'JSON'
+{{"actor": "{actor_id}", "wrap_up": "<2-4 plain lines: what is done, what is left, next step>"}}
+JSON
 ```
-It answers `pending` while your turn is still running and finishes the moment it \
-ends: a wrap-up is written and the thread is archived. Nothing is deleted and the \
-conversation stays resumable. Only when they ask — their instruction is the \
-authority, and the endpoint refuses a close without it."""
+It answers `pending` mid-turn and finishes when the turn ends: your wrap-up is \
+kept and the thread archived. Nothing is deleted; it stays resumable. Only when \
+they ask — the endpoint refuses a close without their authority."""
 
 
 def build_close_hint(*, thread_id: int, actor_id: int | str) -> str:

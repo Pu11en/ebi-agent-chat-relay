@@ -385,6 +385,8 @@ async def _build_system_context(config: RunConfig) -> str | None:
             )
         else:
             parts.append(build_goal_hint(thread_id=config.surface.thread_key, card=card))
+        if config.notify_user_id is not None:
+            parts.extend(await _family_hints(config, store))
 
     # Post-compact guardrail: prevent auto-execution of "pending tasks" from summary.
     if config.post_compact_rerun:
@@ -392,6 +394,42 @@ async def _build_system_context(config: RunConfig) -> str | None:
         logger.info("Post-compact guardrail injected for thread %d", config.surface.thread_key)
 
     return "\n\n".join(parts) if parts else None
+
+
+async def _family_hints(config: RunConfig, store: Any) -> list[str]:
+    """Session families: a helper learns whose it is, a main session its helpers."""
+    from ..session_family import (
+        build_child_hint,
+        build_parent_hint,
+        list_children,
+        load_meta,
+        parent_of,
+    )
+
+    thread_id = config.surface.thread_key
+    hints: list[str] = []
+    try:
+        meta = await load_meta(store, thread_id)
+        parent_id = parent_of(meta)
+        if parent_id is not None:
+            parent_card = await load_goal_card(store, parent_id)
+            hints.append(
+                build_child_hint(
+                    thread_id=thread_id,
+                    parent_id=parent_id,
+                    parent_title=parent_card.purpose if parent_card is not None else None,
+                    close_on_done=(meta or {}).get("close_on_done") is True,
+                )
+            )
+        children = await list_children(store, config.repo, thread_id)
+        parent_hint = build_parent_hint(
+            thread_id=thread_id, actor_id=config.notify_user_id or 0, children=children
+        )
+        if parent_hint:
+            hints.append(parent_hint)
+    except Exception:
+        logger.warning("session family unreadable for thread %d", thread_id, exc_info=True)
+    return hints
 
 
 def _merge_system_context(base: str | None, built: str | None) -> str | None:

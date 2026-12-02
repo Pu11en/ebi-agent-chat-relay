@@ -600,7 +600,7 @@ async def setup_bridge(
     command_surface = CommandSurface.from_ids([*_all_channel_ids, _launcher_home_id])
     # One close/reopen service behind /close, the Sessions buttons, run
     # finalization and startup reconciliation. It archives; it never deletes.
-    lifecycle = build_lifecycle_service(bot, chat_cog, session_repo)
+    lifecycle = build_lifecycle_service(bot, chat_cog, session_repo, settings_repo)
     chat_cog.lifecycle = lifecycle
     chat_cog.command_surface = command_surface  # makes /help location-aware
     surface_cog = SurfaceCommandsCog(

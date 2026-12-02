@@ -20,3 +20,8 @@ def test_hint_says_it_only_applies_when_asked():
 
 def test_hint_is_small_enough_to_inject_every_turn():
     assert len(build_close_hint(thread_id=1, actor_id=2)) < 700
+
+
+def test_hint_asks_for_a_save_point_with_the_close():
+    hint = build_close_hint(thread_id=1, actor_id=2)
+    assert '"wrap_up"' in hint
