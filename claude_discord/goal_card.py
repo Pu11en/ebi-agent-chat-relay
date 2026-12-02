@@ -27,6 +27,8 @@ _KEY = "goal_card:{thread_id}"
 LIMITS = {"purpose": 300, "in_scope": 500, "done_when": 300}
 MAX_DONE_ITEMS = 8
 MAX_DONE_CHARS = 150
+#: Discord rejects messages over 2,000 characters; oldest finished items go first.
+MAX_MESSAGE_CHARS = 1900
 
 
 class _Store(Protocol):
@@ -42,6 +44,7 @@ class GoalCard:
     done_when: str
     done: list[str] = field(default_factory=list)
     message_id: int | None = None
+    pinned: bool = False
 
     def public(self) -> dict[str, Any]:
         """The card as the API returns it (message id as a string, like thread ids)."""
@@ -90,6 +93,7 @@ def merge_update(current: GoalCard | None, data: dict[str, Any]) -> tuple[GoalCa
         GoalCard(
             done=done[-MAX_DONE_ITEMS:],
             message_id=current.message_id if current is not None else None,
+            pinned=current.pinned if current is not None else False,
             **values,
         ),
         "",
@@ -112,6 +116,7 @@ async def load_goal_card(store: _Store | None, thread_id: int) -> GoalCard | Non
             done_when=str(data["done_when"]),
             done=[str(i) for i in data.get("done") or []],
             message_id=int(message_id) if message_id else None,
+            pinned=bool(data.get("pinned", False)),
         )
     except (ValueError, KeyError, TypeError, AttributeError):
         logger.warning("unreadable goal card for thread %s", thread_id)
@@ -123,16 +128,17 @@ async def save_goal_card(store: _Store, thread_id: int, card: GoalCard) -> None:
 
 
 def goal_card_message(card: GoalCard) -> str:
-    """The pinned message text: short lines Drew can read at a glance."""
-    lines = [
+    """The pinned message text: short lines the person can read at a glance."""
+    head = [
         "📌 **Goal card**",
         f"**Purpose:** {card.purpose}",
         f"**In scope:** {card.in_scope}",
         f"**Done when:** {card.done_when}",
     ]
-    if card.done:
-        lines.append("**Finished:**")
-        lines.extend(f"✅ {item}" for item in card.done)
+    done = [f"✅ {item}" for item in card.done]
+    while done and len("\n".join([*head, "**Finished:**", *done])) > MAX_MESSAGE_CHARS:
+        done.pop(0)
+    lines = [*head, "**Finished:**", *done] if done else head
     return "\n".join(lines)
 
 
@@ -140,7 +146,9 @@ _ENDPOINT = """\
 ```bash
 curl -s -X PUT "$CCDB_API_URL/api/threads/{thread_id}/goal" \\
   -H "Authorization: Bearer $CCDB_API_SECRET" -H "Content-Type: application/json" \\
-  -d '{body}'
+  --data @- <<'JSON'
+{body}
+JSON
 ```"""
 
 _NEW = """\

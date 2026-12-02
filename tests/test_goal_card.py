@@ -95,6 +95,13 @@ def test_message_shows_all_slots_and_finished_items() -> None:
     assert len(text) < 2000
 
 
+def test_full_card_fits_one_discord_message() -> None:
+    big = GoalCard("p" * 300, "s" * 500, "d" * 300, done=[f"{i}" + "x" * 149 for i in range(8)])
+    text = goal_card_message(big)
+    assert len(text) <= 2000
+    assert "7xxx" in text  # the newest finished item is the one kept
+
+
 class TestHint:
     def test_without_card_agent_fills_it_in_without_asking(self) -> None:
         hint = build_goal_hint(thread_id=555, card=None)
@@ -107,6 +114,11 @@ class TestHint:
         assert "Fix login" in hint and "login form" in hint
         assert "outside" in hint and "new session" in hint
         assert '"add_done"' in hint
+
+    def test_example_survives_apostrophes(self) -> None:
+        for card in (None, GoalCard("p", "s", "d")):
+            hint = build_goal_hint(thread_id=1, card=card)
+            assert "--data @-" in hint and "-d '" not in hint
 
     def test_small_enough_to_inject_every_turn(self) -> None:
         big = GoalCard("p" * 300, "s" * 500, "d" * 300, done=["x" * 150] * MAX_DONE_ITEMS)
@@ -159,6 +171,18 @@ class TestInjection:
                 surface=MemorySurface(),
                 runner=_runner(None),
                 prompt="x",
+                backend_settings=_settings(store),
+            )
+        )
+        assert context is None or "Goal card" not in context
+
+    async def test_not_injected_for_teams(self, store: SettingsRepository) -> None:
+        context = await _build_system_context(
+            RunConfig(
+                surface=MemorySurface(),
+                runner=_runner(8080),
+                prompt="x",
+                session_origin="teams",
                 backend_settings=_settings(store),
             )
         )
@@ -249,6 +273,32 @@ class TestApi:
         await client.put("/api/threads/123/goal", json={"add_done": "x"})
         edit_kwargs = client.message.edit.await_args.kwargs  # type: ignore[attr-defined]
         assert not edit_kwargs["allowed_mentions"].everyone
+
+    async def test_concurrent_first_puts_post_one_card(self, client: TestClient) -> None:
+        import asyncio
+
+        first, second = await asyncio.gather(
+            client.put("/api/threads/123/goal", json=FULL),
+            client.put("/api/threads/123/goal", json={**FULL, "add_done": "x"}),
+        )
+        assert first.status == second.status == 200
+        assert client.thread.send.await_count == 1  # type: ignore[attr-defined]
+
+    async def test_failed_pin_is_retried_on_next_update(self, client: TestClient) -> None:
+        forbidden = discord.Forbidden(MagicMock(status=403), "no perms")
+        client.message.pin.side_effect = [forbidden, None]  # type: ignore[attr-defined]
+        await client.put("/api/threads/123/goal", json=FULL)
+        resp = await client.put("/api/threads/123/goal", json={"add_done": "x"})
+        assert (await resp.json())["pinned"] is True
+        assert client.message.pin.await_count == 2  # type: ignore[attr-defined]
+
+    async def test_failed_edit_is_502_and_keeps_old_card(self, client: TestClient) -> None:
+        await client.put("/api/threads/123/goal", json=FULL)
+        client.message.edit.side_effect = discord.HTTPException(MagicMock(status=500), "x")  # type: ignore[attr-defined]
+        resp = await client.put("/api/threads/123/goal", json={"add_done": "x"})
+        assert resp.status == 502
+        card = await load_goal_card(client.store, 123)  # type: ignore[attr-defined]
+        assert card is not None and card.done == []
 
     async def test_get_returns_the_card(self, client: TestClient) -> None:
         assert (await client.get("/api/threads/123/goal")).status == 404

@@ -369,9 +369,11 @@ async def _build_system_context(config: RunConfig) -> str | None:
     # Goal card: fill it in from the first message, then keep to its scope. Read
     # from the settings store BackendSettings already wraps (the same one the
     # API writes); without a store or control plane there is nothing to call.
+    # Discord threads only: other surfaces' thread keys are not pinnable threads.
     store = getattr(config.backend_settings, "repo", None)
     if (
-        not config.slim_context
+        config.session_origin == "discord"
+        and not config.slim_context
         and store is not None
         and getattr(config.runner, "api_port", None) is not None
     ):
