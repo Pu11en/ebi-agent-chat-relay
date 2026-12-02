@@ -51,6 +51,7 @@ from ..catalog_query import build_catalog_hint
 from ..close_hint import build_close_hint
 from ..discord_ui.ask_handler import collect_ask_answers
 from ..discord_ui.embeds import error_embed, timeout_embed
+from ..goal_card import build_goal_hint, load_goal_card
 from ..lounge import build_lounge_prompt
 from ..pr_completion_gate import GitHubPrCompletionGate, build_completion_prompt
 from ..spawn_hint import build_spawn_hint
@@ -364,6 +365,24 @@ async def _build_system_context(config: RunConfig) -> str | None:
                     working_dir=str(config.runner.working_dir),
                 )
             )
+
+    # Goal card: fill it in from the first message, then keep to its scope. Read
+    # from the settings store BackendSettings already wraps (the same one the
+    # API writes); without a store or control plane there is nothing to call.
+    store = getattr(config.backend_settings, "repo", None)
+    if (
+        not config.slim_context
+        and store is not None
+        and getattr(config.runner, "api_port", None) is not None
+    ):
+        try:
+            card = await load_goal_card(store, config.surface.thread_key)
+        except Exception:
+            logger.warning(
+                "goal card unreadable for thread %d", config.surface.thread_key, exc_info=True
+            )
+        else:
+            parts.append(build_goal_hint(thread_id=config.surface.thread_key, card=card))
 
     # Post-compact guardrail: prevent auto-execution of "pending tasks" from summary.
     if config.post_compact_rerun:

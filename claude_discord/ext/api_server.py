@@ -623,6 +623,8 @@ class ApiServer:
         # Session spawn route
         self.app.router.add_post("/api/spawn", self.spawn)
         self.app.router.add_post("/api/secrets/request", self.request_secret)
+        self.app.router.add_get("/api/threads/{thread_id}/goal", self.get_goal_card)
+        self.app.router.add_put("/api/threads/{thread_id}/goal", self.put_goal_card)
         # Sequential task loop (fresh session per plan task)
         self.app.router.add_post("/api/loops", self.start_task_loop)
         # Authenticated external ingest route (browser extension / webhooks)
@@ -2868,6 +2870,91 @@ class ApiServer:
             {"status": "posted", "name": name, "path": str(path), "saved": path.exists()},
             status=201,
         )
+
+    async def get_goal_card(self, request: web.Request) -> web.Response:
+        """GET /api/threads/{thread_id}/goal — the thread's goal card, or 404."""
+        from ..goal_card import load_goal_card
+
+        if self.settings_repo is None:
+            return web.json_response({"error": "no settings store"}, status=503)
+        try:
+            thread_id = int(request.match_info["thread_id"])
+        except ValueError:
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        card = await load_goal_card(self.settings_repo, thread_id)
+        if card is None:
+            return web.json_response({"error": "no goal card"}, status=404)
+        return web.json_response({"card": card.public()})
+
+    async def put_goal_card(self, request: web.Request) -> web.Response:
+        """PUT /api/threads/{thread_id}/goal — set or update the thread's pinned goal card.
+
+        Body (JSON): ``purpose``, ``in_scope``, ``done_when`` (all required the first
+        time, each optional afterwards), ``done`` (list, replaces the finished items)
+        and ``add_done`` (one finished item to append). The first call posts the card
+        in the thread and pins it; later calls edit that message (posting a fresh one
+        if it was deleted). A failed pin is reported, not fatal.
+
+        Returns (200): ``{"status": "saved", "card": {...}, "pinned": bool}``.
+        """
+        import discord as _discord
+
+        from ..goal_card import goal_card_message, load_goal_card, merge_update, save_goal_card
+
+        if self.settings_repo is None:
+            return web.json_response({"error": "no settings store"}, status=503)
+        try:
+            thread_id = int(request.match_info["thread_id"])
+        except ValueError:
+            return web.json_response({"error": "thread_id must be an integer"}, status=400)
+        try:
+            data = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        current = await load_goal_card(self.settings_repo, thread_id)
+        card, error = merge_update(current, data)
+        if card is None:
+            return web.json_response({"error": error}, status=400)
+
+        thread = self.bot.get_channel(thread_id)
+        if thread is None:
+            try:
+                thread = await self.bot.fetch_channel(thread_id)
+            except Exception:
+                return web.json_response({"error": "thread not found"}, status=404)
+        if not isinstance(thread, _discord.Thread):
+            return web.json_response({"error": "goal cards live in threads"}, status=400)
+
+        text = goal_card_message(card)
+        # The card is agent-written text: it must never ping anyone.
+        quiet = _discord.AllowedMentions.none()
+        message = None
+        if card.message_id is not None:
+            try:
+                message = await thread.fetch_message(card.message_id)
+                await message.edit(content=text, allowed_mentions=quiet)
+            except _discord.NotFound:
+                message = None
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't edit thread %d's card", thread_id)
+                return web.json_response({"error": "couldn't edit the card"}, status=502)
+        pinned = True
+        if message is None:
+            try:
+                message = await thread.send(text, allowed_mentions=quiet)
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't post in thread %d", thread_id)
+                return web.json_response({"error": "couldn't post the card"}, status=502)
+            card.message_id = message.id
+            try:
+                await message.pin(reason="Session goal card")
+            except _discord.HTTPException:
+                logger.warning("goal card: couldn't pin in thread %d", thread_id)
+                pinned = False
+        await save_goal_card(self.settings_repo, thread_id, card)
+        return web.json_response({"status": "saved", "card": card.public(), "pinned": pinned})
 
     async def spawn(self, request: web.Request) -> web.Response:
         """POST /api/spawn — create a new Discord thread and optionally start Claude Code.
