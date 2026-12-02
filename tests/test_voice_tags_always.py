@@ -97,3 +97,21 @@ async def test_a_rename_failure_on_the_donor_still_tags_the_new_thread(bot: Magi
     label = await VoiceTagger(bot, settings, session_repo=_repo(used)).tag_thread(new)
 
     assert label == SPOKEN_LABELS[0]
+
+
+async def test_a_main_session_with_open_helpers_keeps_its_word(bot: MagicMock) -> None:
+    """Session families: a quiet main session whose helpers still work is not idle."""
+    new = _thread(999, "📂 repo")
+    donor = _thread(5, f"[{SPOKEN_LABELS[4]}] other work")
+    bot.get_channel.side_effect = lambda tid: {999: new, 5: donor}.get(tid)
+    used = {i + 1: _ago(1) for i in range(len(SPOKEN_LABELS))}
+    used[3] = _ago(24 * 28)  # oldest, but it owns an open helper (thread 700)
+    used[5] = _ago(IDLE_RELEASE_HOURS + 1)
+    used[700] = _ago(0.1)
+    settings = _full_pool()
+    settings.store["thread_children:3"] = "[700]"
+
+    label = await VoiceTagger(bot, settings, session_repo=_repo(used)).tag_thread(new)
+
+    assert label == SPOKEN_LABELS[4]
+    assert settings.store["voice_label:3"] == SPOKEN_LABELS[2]

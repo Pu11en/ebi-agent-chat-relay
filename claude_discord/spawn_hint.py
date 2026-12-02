@@ -29,10 +29,11 @@ curl -s -X POST "$CCDB_API_URL/api/spawn" \\
 ```
 Default to this project's folder (use a catalog `path` for another project). Add \
 `"backend": "codex"` only if they name another agent. With no task, send \
-`"empty": true, "auto_start": false`, a thread_name and no prompt. The new thread \
-is your helper: it is titled ↳ under this one, closes itself when its job is \
-finished and verified, and posts a one-line result here. For a separate long-lived \
-session add `"close_on_done": false`. Reply with the new thread_id. Only when they ask."""
+`"empty": true, "auto_start": false`, a thread_name and no prompt. For a sub-job \
+of this session (usual) add `"role": "helper", "goal": "…", "done_when": "…"`: \
+it sits ↳ under this one, closes itself when done with proof and posts its result \
+here (max 5 open). Omit `role` for separate, long-lived work. Reply with the new \
+thread_id. Only when they ask."""
 
 
 def build_spawn_hint(*, thread_id: int, actor_id: int | str, working_dir: str) -> str:

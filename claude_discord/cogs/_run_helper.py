@@ -401,6 +401,7 @@ async def _family_hints(config: RunConfig, store: Any) -> list[str]:
     from ..session_family import (
         build_child_hint,
         build_parent_hint,
+        is_helper,
         list_children,
         load_meta,
         parent_of,
@@ -411,7 +412,7 @@ async def _family_hints(config: RunConfig, store: Any) -> list[str]:
     try:
         meta = await load_meta(store, thread_id)
         parent_id = parent_of(meta)
-        if parent_id is not None:
+        if parent_id is not None and is_helper(meta):
             parent_card = await load_goal_card(store, parent_id)
             hints.append(
                 build_child_hint(
@@ -419,9 +420,11 @@ async def _family_hints(config: RunConfig, store: Any) -> list[str]:
                     parent_id=parent_id,
                     parent_title=parent_card.purpose if parent_card is not None else None,
                     close_on_done=(meta or {}).get("close_on_done") is True,
+                    goal=(meta or {}).get("goal"),
+                    done_when=(meta or {}).get("done_when"),
                 )
             )
-        children = await list_children(store, config.repo, thread_id)
+        children = await list_children(store, config.repo, thread_id, include_closed=True)
         parent_hint = build_parent_hint(
             thread_id=thread_id, actor_id=config.notify_user_id or 0, children=children
         )

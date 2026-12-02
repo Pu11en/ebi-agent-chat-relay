@@ -28,10 +28,10 @@ def test_hint_only_applies_when_asked_and_opens_a_helper():
     hint = build_spawn_hint(thread_id=1, actor_id=2, working_dir="/w")
     assert "asks you to start" in hint
     assert '"empty": true' in hint
-    # Session families: the new thread is a ↳ helper that closes itself when done,
-    # unless the person wants a separate long-lived session.
+    # Session families: a sub-job is an opt-in ↳ helper that closes itself when done;
+    # leaving the role out keeps a separate, long-lived session.
     assert "↳" in hint and "closes itself" in hint
-    assert '"close_on_done": false' in hint
+    assert '"role": "helper"' in hint and '"done_when"' in hint
 
 
 def test_hint_is_small_enough_to_inject_every_turn():
