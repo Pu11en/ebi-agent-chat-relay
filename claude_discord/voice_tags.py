@@ -204,7 +204,9 @@ class VoiceTagger:
                 released.add(thread_id)
         wanted = [tid for tid in thread_ids if tid not in excluded]
         labels, minted, _ = assign_labels(wanted, existing, released_ids=released)
-        short = [tid for tid in wanted if tid not in labels]
+        # Only a thread in use may take an idle thread's word; handing it to another
+        # quiet thread just moves it back and forth on every pass (1 Dec 2026).
+        short = [tid for tid in wanted if tid not in labels and not await self._known_idle(tid)]
         if short:
             donors = await self._idle_holders(existing, released | set(short), len(short))
             for thread_id in donors:
@@ -269,7 +271,11 @@ class VoiceTagger:
             held, excluded = before
             excluded |= self.ineligible
             report["assigned"] = sum(1 for tid, word in labels.items() if held.get(tid) != word)
-            wanting = [tid for tid in owners if tid not in labels and tid not in excluded]
+            wanting = [
+                tid
+                for tid in owners
+                if tid not in labels and tid not in excluded and not await self._known_idle(tid)
+            ]
             # The helper least recently used gives its word up first.
             donors = [tid for tid in reversed(helpers) if tid in labels]
             for owner in wanting:
@@ -375,25 +381,32 @@ class VoiceTagger:
         except Exception:
             return True  # unknown is never a reason to take a word
 
+    async def _known_idle(self, thread_id: int) -> bool:
+        """Untouched for IDLE_RELEASE_HOURS by the session record; unknown is in use."""
+        if self.session_repo is None:
+            return False
+        cutoff = dt.datetime.now() - dt.timedelta(hours=IDLE_RELEASE_HOURS)
+        try:
+            record = await self.session_repo.get(thread_id)
+            used = dt.datetime.fromisoformat(str(record.last_used_at)) if record else None
+        except Exception:
+            return False
+        if used is None or used.tzinfo is not None or used > cutoff:
+            return False
+        # A main session with open helpers is still in use, however quiet.
+        return not await self._owns_open_helpers(thread_id)
+
     async def _idle_holders(self, existing: dict[int, str], skip: set[int], need: int) -> list[int]:
         """Up to *need* holders idle for IDLE_RELEASE_HOURS, longest-idle first."""
         if self.session_repo is None or need <= 0:
             return []
-        cutoff = dt.datetime.now() - dt.timedelta(hours=IDLE_RELEASE_HOURS)
         idle: list[tuple[dt.datetime, int]] = []
         for thread_id in existing:
-            if thread_id in skip:
-                continue
-            try:
-                record = await self.session_repo.get(thread_id)
-                used = dt.datetime.fromisoformat(str(record.last_used_at)) if record else None
-            except Exception:
+            if thread_id in skip or not await self._known_idle(thread_id):
                 continue  # unknown idleness is never a reason to take a word
-            if used is not None and used.tzinfo is None and used <= cutoff:
-                # A main session with open helpers is still in use, however quiet.
-                if await self._owns_open_helpers(thread_id):
-                    continue
-                idle.append((used, thread_id))
+            record = await self.session_repo.get(thread_id)
+            if record is not None:
+                idle.append((dt.datetime.fromisoformat(str(record.last_used_at)), thread_id))
         return [thread_id for _used, thread_id in sorted(idle)[:need]]
 
     async def _untitle_reclaimed(self) -> None:
