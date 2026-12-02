@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -41,7 +42,7 @@ from .voice_labels import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["HELPER_TITLE_PREFIXES", "MAX_RETITLES_PER_CALL", "VoiceTagger"]
+__all__ = ["HELPER_TITLE_PREFIXES", "IDLE_RELEASE_HOURS", "MAX_RETITLES_PER_CALL", "VoiceTagger"]
 
 #: Title prefixes of the threads workflows open for themselves: Go Work's ⚡
 #: workers and 🔁 build threads, project-lookup workers and handoff job threads.
@@ -69,6 +70,17 @@ HELPER_TITLE_PREFIXES: tuple[str, ...] = (
 MAX_RETITLES_PER_CALL = 12
 
 
+#: When every word is promised, a thread untouched this long gives its word to a new one.
+#:
+#: Closure is the clean release, but sessions are often left open: on 1 Dec 2026 four
+#: of the ten words were held by threads last used on 2-3 November, so every new
+#: session came up untagged. Drew: "make sure there's always a tag." A thread nobody
+#: has used for two hours is done for now; only threads whose idleness is *known*
+#: (a session row with a last-used time) ever give a word up, longest-idle first,
+#: and only as many as the full pool is short.
+IDLE_RELEASE_HOURS = 2
+
+
 class VoiceTagger:
     """Assigns and displays spoken tags. Safe with no settings repository."""
 
@@ -82,6 +94,8 @@ class VoiceTagger:
         self.bot = bot
         self.settings_repo = settings_repo
         self.session_repo = session_repo
+        #: Threads whose word this tagger gave to another thread (titles to clean).
+        self.reclaimed: list[int] = []
         if self.session_repo is None:
             bot_repo = getattr(bot, "session_repo", None)
             if isinstance(bot_repo, SessionRepository):
@@ -125,6 +139,7 @@ class VoiceTagger:
         if label is not None and title_tag(thread.name) != label:
             with contextlib.suppress(discord.HTTPException):
                 await thread.edit(name=tagged_title(thread.name, label))
+        await self._untitle_reclaimed()
         return label
 
     # -- the bulk pass, over a set of session views ------------------------
@@ -142,6 +157,7 @@ class VoiceTagger:
         # A failed snapshot is unknown, not evidence that a title is stale.
         if labels is not None:
             await self.show_in_titles(views)
+        await self._untitle_reclaimed()
 
     async def _assign(
         self, thread_ids: list[int], *, closed: set[int] | None = None
@@ -183,9 +199,24 @@ class VoiceTagger:
                 )
             else:
                 released.add(thread_id)
-        labels, minted, _ = assign_labels(
-            [tid for tid in thread_ids if tid not in excluded], existing, released_ids=released
-        )
+        wanted = [tid for tid in thread_ids if tid not in excluded]
+        labels, minted, _ = assign_labels(wanted, existing, released_ids=released)
+        short = [tid for tid in wanted if tid not in labels]
+        if short:
+            donors = await self._idle_holders(existing, released | set(short), len(short))
+            for thread_id in donors:
+                try:
+                    await self.settings_repo.delete(label_key(thread_id))
+                except Exception:
+                    logger.warning("Could not free idle thread %s's tag", thread_id, exc_info=True)
+                    continue
+                released.add(thread_id)
+                self.reclaimed.append(thread_id)
+                logger.info(
+                    "Spoken tag %r freed from idle thread %s", existing[thread_id], thread_id
+                )
+            if self.reclaimed:
+                labels, minted, _ = assign_labels(wanted, existing, released_ids=released)
         for thread_id, label in minted.items():
             try:
                 await self.settings_repo.set(label_key(thread_id), label)
@@ -271,6 +302,8 @@ class VoiceTagger:
                 logger.debug("Could not retitle thread %s: %s", tid, exc)
                 continue
             report["retagged"] += 1
+        self.reclaimed = [t for t in self.reclaimed if t not in visible]
+        await self._untitle_reclaimed()
         return report
 
     async def show_in_titles(self, views: list[dict[str, Any]]) -> None:
@@ -330,6 +363,32 @@ class VoiceTagger:
             # went unnoticed in the first place.
             logger.debug("Could not resolve thread %s: %s", thread_id, exc)
             return None
+
+    async def _idle_holders(self, existing: dict[int, str], skip: set[int], need: int) -> list[int]:
+        """Up to *need* holders idle for IDLE_RELEASE_HOURS, longest-idle first."""
+        if self.session_repo is None or need <= 0:
+            return []
+        cutoff = dt.datetime.now() - dt.timedelta(hours=IDLE_RELEASE_HOURS)
+        idle: list[tuple[dt.datetime, int]] = []
+        for thread_id in existing:
+            if thread_id in skip:
+                continue
+            try:
+                record = await self.session_repo.get(thread_id)
+                used = dt.datetime.fromisoformat(str(record.last_used_at)) if record else None
+            except Exception:
+                continue  # unknown idleness is never a reason to take a word
+            if used is not None and used.tzinfo is None and used <= cutoff:
+                idle.append((used, thread_id))
+        return [thread_id for _used, thread_id in sorted(idle)[:need]]
+
+    async def _untitle_reclaimed(self) -> None:
+        """Take the old tag off the titles of threads that gave their word away."""
+        while self.reclaimed:
+            thread = await self.editable_thread(self.reclaimed.pop(0))
+            if isinstance(thread, discord.Thread) and title_tag(thread.name):
+                with contextlib.suppress(discord.HTTPException):
+                    await thread.edit(name=strip_title_tag(thread.name))
 
     async def _stored(self) -> tuple[dict[int, str], set[int]] | None:
         """Every tag currently promised, or None when it cannot be read."""

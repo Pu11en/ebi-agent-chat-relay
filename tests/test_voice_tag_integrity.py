@@ -77,7 +77,12 @@ async def test_paginated_api_never_reclaims_an_open_holder(
     if closed_holder is not None:
         await close(roster, closed_holder)
     async with aiosqlite.connect(roster.sessions.db_path) as db:
-        await db.execute("UPDATE sessions SET last_used_at = '2000-01-01 00:00:00'")
+        # Recently used (within IDLE_RELEASE_HOURS): a page boundary or a full pool is
+        # no reason to take their words. Long-idle holders are covered in
+        # test_voice_tags_always.py.
+        await db.execute(
+            "UPDATE sessions SET last_used_at = datetime('now', 'localtime', '-1 hour')"
+        )
         await db.commit()
     await roster.sessions.save(999, "new-native")
 
